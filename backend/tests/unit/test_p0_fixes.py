@@ -1,0 +1,907 @@
+"""P0 gap fixes (Functional-Spec G-01 .. G-08).
+
+  G-01 realised PnL is booked (TradeOrder/Position/Strategy/equity) -> daily-loss & loss-streak guards work
+  G-02 exchange-side SL/TP/liquidation is recognised by the Reconciler (no drift, no strategy pause)
+  G-03 local take-profit in StopMonitor; reverse-signal exit is opt-in (live == backtest)
+  G-04 residual conditional orders are cancelled when a position closes
+  G-05 filled-late / ack-only entry orders are adopted as Positions
+  G-06 private-WS order/trade ingestion
+  G-07 kill switch cancels entry orders on the exchange
+  G-08 total-notional / open-orders / drawdown / unrealised-loss / loss-streak / margin / funding-cost rules
+
+Runs under pytest or as a script: `python -m tests.unit.test_p0_fixes`.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any
+from unittest.mock import patch
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from app.core import fill_ingest, kill_switch as ks, reconciler as recon_mod
+from app.core.gate_client import gate_client
+from app.core.pnl import compute_pnl, trading_day_start_utc
+from app.core.position_closer import close_position_market, finalize_close
+from app.core.risk_guard import risk_guard
+from app.core.shared_bus import HardStop, bus
+from app.core.stop_monitor import StopMonitor
+from app.models import (
+    Base,
+    OrderIntent,
+    Position,
+    PositionStop,
+    Strategy,
+    SystemSetting,
+    TradeFill,
+    TradeOrder,
+)
+
+
+# ------------------------------------------------------------------ harness
+@contextlib.contextmanager
+def capture_notifier():
+    from app.core.notifier import notifier
+
+    emitted: list[dict[str, Any]] = []
+    orig = notifier.emit
+
+    async def fake(**kw: Any) -> None:
+        emitted.append(kw)
+
+    notifier.emit = fake  # type: ignore[method-assign]
+    try:
+        yield emitted
+    finally:
+        notifier.emit = orig  # type: ignore[method-assign]
+
+
+@contextlib.asynccontextmanager
+async def env(**setting_kw: Any):
+    engine = create_async_engine(
+        "sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    Session = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    bus.hard_stops.clear()
+    bus.latest_marks.clear()
+    bus.latest_prices.clear()
+    bus.margin_state = "OK"
+    bus.reconcile_ok = True
+    bus.open_blocked_stale_market = False
+    bus.ai_circuit_open = False
+    bus.ai_budget_exhausted = False
+    kw = {"execution_mode": "DRY_RUN", "mock_market": True}
+    kw.update(setting_kw)
+    async with Session() as s:
+        settings = SystemSetting(**kw)
+        s.add(settings)
+        await s.commit()
+        try:
+            with patch.object(recon_mod, "SessionLocal", Session), patch.object(
+                fill_ingest, "SessionLocal", Session
+            ), patch.object(
+                gate_client, "get_market_meta", _fake_meta
+            ):
+                yield s, settings, Session
+        finally:
+            bus.hard_stops.clear()
+            bus.latest_marks.clear()
+            bus.latest_prices.clear()
+            bus.margin_state = "OK"
+            while not bus.event_queue.empty():
+                bus.event_queue.get_nowait()
+            await engine.dispose()
+
+
+async def _fake_meta(symbol: str, settings: Any = None) -> dict[str, Any]:
+    return {"symbol": symbol, "contract_multiplier": "1", "position_mode": "single"}
+
+
+def _strategy() -> Strategy:
+    return Strategy(name="t", strategy_type="EMA_PULLBACK", symbol="BTC_USDT", status="RUNNING")
+
+
+def _long(strategy_id: int | None = None, **kw: Any) -> Position:
+    base = dict(
+        strategy_id=strategy_id,
+        symbol="BTC_USDT",
+        side="LONG",
+        quantity=Decimal("2"),
+        entry_price=Decimal("100"),
+        stop_loss_price=Decimal("95"),
+        take_profit_price=Decimal("110"),
+        stop_trigger_price_type="MARK",
+        status="OPEN",
+        execution_mode="DRY_RUN",
+    )
+    base.update(kw)
+    return Position(**base)
+
+
+_OPEN_KW = dict(
+    symbol="ETH_USDT",
+    side="LONG",
+    entry_price=Decimal("100"),
+    stop_loss=Decimal("98"),
+    market_type="futures",
+    position_mode="single",
+    target_leverage=Decimal("2"),
+    risk_per_trade_pct=Decimal("0.001"),
+    contract_multiplier=Decimal("1"),
+    qty_step=Decimal("1"),
+    min_qty=Decimal("1"),
+    mark_price=Decimal("100"),
+)
+
+
+async def _evaluate(s: Any, settings: Any, cid: str = "t-new-1", **over: Any):
+    kw = dict(_OPEN_KW)
+    kw.update(over)
+    return await risk_guard.evaluate_open(s, settings, client_order_id=cid, **kw)
+
+
+# ------------------------------------------------------------------ pure helpers
+async def _pnl_math() -> None:
+    assert compute_pnl("LONG", Decimal("100"), Decimal("110"), Decimal("2")) == Decimal("20")
+    assert compute_pnl("SHORT", Decimal("100"), Decimal("110"), Decimal("2")) == Decimal("-20")
+    assert compute_pnl("LONG", Decimal("100"), Decimal("110"), Decimal("2"), Decimal("0.01")) == Decimal("0.2")
+    assert compute_pnl("LONG", Decimal("100"), Decimal("110"), Decimal("2"), fee=Decimal("1")) == Decimal("19")
+
+
+async def _trading_day_boundary_uses_timezone() -> None:
+    # 2026-12-06 20:00 UTC == 2026-12-07 04:00 Asia/Shanghai -> that local day started 2026-12-06 16:00 UTC
+    start = trading_day_start_utc("Asia/Shanghai", datetime(2026, 12, 6, 20, 0, 0))
+    assert start == datetime(2026, 12, 6, 16, 0, 0), start
+    assert trading_day_start_utc("UTC", datetime(2026, 12, 6, 20, 0, 0)) == datetime(2026, 12, 6, 0, 0, 0)
+
+
+# ------------------------------------------------------------------ G-01 / G-04
+async def _finalize_books_pnl_equity_strategy() -> None:
+    async with env(account_equity_usdt=Decimal("10000")) as (s, settings, _):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        pos = _long(st.id)
+        s.add(pos)
+        await s.flush()
+        s.add(PositionStop(position_id=pos.id, symbol="BTC_USDT", side="LONG", stop_price=Decimal("95"),
+                           qty=Decimal("2"), version=1, status="ACTIVE"))
+        bus.hard_stops[pos.id] = HardStop(position_id=pos.id, symbol="BTC_USDT", side="LONG",
+                                          stop_price=Decimal("95"))
+        pnl = await finalize_close(s, settings, pos, exit_price=Decimal("110"), reason="TEST", channel="LOCAL_TP")
+        await s.commit()
+
+        assert pnl == Decimal("20")
+        assert pos.status == "CLOSED" and pos.exit_price == Decimal("110") and pos.close_reason == "TEST"
+        assert Decimal(pos.realized_pnl) == Decimal("20")
+        assert Decimal(st.realized_pnl) == Decimal("20") and st.win_trades == 1
+        assert Decimal(settings.account_equity_usdt) == Decimal("10020")
+        assert Decimal(settings.equity_peak_usdt) == Decimal("10020")
+        assert pos.id not in bus.hard_stops
+        order = await s.scalar(select(TradeOrder))
+        assert Decimal(order.realized_pnl) == Decimal("20") and order.status == "FILLED"
+        stop = await s.scalar(select(PositionStop))
+        assert stop.status == "CLOSED"
+
+
+async def _finalize_cancels_residual_conditional_orders() -> None:
+    cancelled: list[str] = []
+
+    async def fake_cancel(_settings: Any, oid: str) -> dict[str, Any]:
+        cancelled.append(oid)
+        return {"ok": True}
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        pos = _long(protection_order_id="111", take_profit_order_id="222")
+        s.add(pos)
+        await s.flush()
+        with patch.object(gate_client, "cancel_price_order", fake_cancel):
+            await finalize_close(s, settings, pos, exit_price=Decimal("96"), reason="T", channel="LOCAL_STOP")
+        assert sorted(cancelled) == ["111", "222"], cancelled
+
+        cancelled.clear()
+        pos2 = _long(protection_order_id="333", take_profit_order_id="444")
+        s.add(pos2)
+        await s.flush()
+        with patch.object(gate_client, "cancel_price_order", fake_cancel):
+            await finalize_close(s, settings, pos2, exit_price=Decimal("110"), reason="T",
+                                 channel="EXCHANGE_PROTECTION", skip_cancel_ids=["444"])
+        assert cancelled == ["333"], cancelled  # the leg that already fired is not cancelled
+
+
+async def _close_market_failure_and_success() -> None:
+    async with env() as (s, settings, _):
+        pos = _long()
+        s.add(pos)
+        await s.flush()
+
+        async def fail(*a: Any, **k: Any) -> dict[str, Any]:
+            return {"ok": False, "message": "boom", "error_code": "X"}
+
+        with patch.object(gate_client, "close_position", fail):
+            res = await close_position_market(s, settings, pos, reason="T", channel="MANUAL_CLOSE")
+        assert not res["ok"] and pos.status == "RECONCILIATION_REQUIRED"
+        intent = await s.scalar(select(OrderIntent))
+        assert intent.status == "FAILED"
+
+        pos.status = "OPEN"
+
+        async def ok(*a: Any, **k: Any) -> dict[str, Any]:
+            return {"ok": True, "status": "FILLED", "exchange_order_id": "e1"}
+
+        with patch.object(gate_client, "close_position", ok):
+            res = await close_position_market(
+                s, settings, pos, reason="T", channel="MANUAL_CLOSE", exit_hint=Decimal("90")
+            )
+        assert res["ok"] and pos.status == "CLOSED"
+        assert res["pnl"] == Decimal("-20") and pos.exit_price == Decimal("90")
+
+
+async def _daily_loss_limit_now_sees_realised_losses() -> None:
+    async with env(account_equity_usdt=Decimal("10000")) as (s, settings, _):
+        before = await _evaluate(s, settings, "t-a")
+        assert before.approved, before
+        pos = _long()  # BTC loss; ETH evaluated so symbol cooldown doesn't mask the check
+        s.add(pos)
+        await s.flush()
+        await finalize_close(s, settings, pos, exit_price=Decimal("-100"), reason="T", channel="LOCAL_STOP")
+        await s.commit()  # pnl = (-100-100)*2 = -400 <= legacy daily_max_loss_usdt(300)
+        after = await _evaluate(s, settings, "t-b")
+        assert not after.approved and after.reason == "DAILY_LOSS_LIMIT", after
+
+
+async def _global_consecutive_losses_pause() -> None:
+    async with env() as (s, settings, _):
+        for i in range(5):
+            s.add(TradeOrder(client_order_id=f"t-l{i}", symbol="BTC_USDT", side="SELL", status="FILLED",
+                             realized_pnl=Decimal("-1"), finished_at=datetime.utcnow(),
+                             created_at=datetime.utcnow() - timedelta(hours=1, minutes=i)))
+        await s.commit()
+        res = await _evaluate(s, settings)
+        assert not res.approved and res.reason == "COOLDOWN", res
+        assert res.details and res.details.get("global_consecutive_losses") == 5
+
+
+# ------------------------------------------------------------------ G-08 rules
+async def _drawdown_limit() -> None:
+    async with env(account_equity_usdt=Decimal("8000"), equity_peak_usdt=Decimal("10000")) as (s, settings, _):
+        res = await _evaluate(s, settings)
+        assert not res.approved and res.reason == "DRAWDOWN_LIMIT", res
+        settings.equity_peak_usdt = Decimal("8000")  # what POST /reset-drawdown does
+        assert (await _evaluate(s, settings, "t-c")).approved
+
+
+async def _unrealised_loss_limit() -> None:
+    async with env(account_equity_usdt=Decimal("100000")) as (s, settings, _):
+        s.add(_long(quantity=Decimal("100")))  # entry 100
+        await s.commit()
+        bus.latest_marks["BTC_USDT"] = Decimal("97")  # -300 <= -200
+        res = await _evaluate(s, settings)
+        assert not res.approved and res.reason == "UNREALIZED_LOSS_LIMIT", res
+
+
+async def _total_notional_cap() -> None:
+    async with env(account_equity_usdt=Decimal("10000")) as (s, settings, _):
+        s.add(_long(quantity=Decimal("40")))  # 4000 open + 500 new <= 5000
+        await s.commit()
+        bus.latest_marks["BTC_USDT"] = Decimal("100")
+        assert (await _evaluate(s, settings, "t-ok")).approved
+        pos = (await s.scalars(select(Position))).first()
+        pos.quantity = Decimal("46")  # 4600 + 500 > 5000
+        await s.commit()
+        res = await _evaluate(s, settings, "t-no")
+        assert not res.approved and res.reason == "EXPOSURE_EXCEEDED", res
+        assert res.details and "max_total_notional" in res.details
+
+
+async def _max_open_orders() -> None:
+    async with env(max_open_orders=2) as (s, settings, _):
+        for i in range(2):
+            s.add(TradeOrder(client_order_id=f"t-o{i}", symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
+                             created_at=datetime.utcnow() - timedelta(hours=2)))
+        await s.commit()
+        res = await _evaluate(s, settings)
+        assert not res.approved and res.reason == "EXPOSURE_EXCEEDED" and res.details["max_open_orders"] == 2
+
+
+async def _margin_state_blocks_opens() -> None:
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        bus.margin_state = "REDUCE"
+        res = await _evaluate(s, settings)
+        assert not res.approved and res.reason == "MARGIN_LIMIT", res
+        bus.margin_state = "OK"
+        assert (await _evaluate(s, settings, "t-m2")).approved
+
+
+async def _funding_cost_budget_and_stale_data() -> None:
+    now = time.time()
+    async with env(max_expected_funding_cost_pct_of_risk_budget=Decimal("0.01")) as (s, settings, _):
+        near = await _evaluate(s, settings, "t-f1", funding_rate=Decimal("0.0008"),
+                               funding_next_apply=now + 300, funding_fetched_at=now)
+        assert not near.approved and near.reason == "FUNDING_TOO_HIGH" and "expected_funding_cost" in near.details
+        far = await _evaluate(s, settings, "t-f2", funding_rate=Decimal("0.0008"),
+                              funding_next_apply=now + 3 * 3600, funding_fetched_at=now)
+        assert far.approved, far
+        favourable = await _evaluate(s, settings, "t-f3", funding_rate=Decimal("-0.0008"),
+                                     funding_next_apply=now + 300, funding_fetched_at=now)
+        assert favourable.approved, favourable  # LONG receives negative funding
+        stale = await _evaluate(s, settings, "t-f4", funding_rate=Decimal("0.0001"),
+                                funding_next_apply=now + 300, funding_fetched_at=now - 100000)
+        assert not stale.approved and stale.details["funding_data"] == "STALE"
+
+
+# ------------------------------------------------------------------ G-03
+async def _stop_monitor_local_take_profit() -> None:
+    async with env() as (s, settings, _):
+        mon = StopMonitor()
+        bus.hard_stops[1] = HardStop(position_id=1, symbol="BTC_USDT", side="LONG",
+                                     stop_price=Decimal("95"), take_profit=Decimal("110"))
+        bus.set_price("BTC_USDT", Decimal("105"))
+        assert mon.scan_once() == 0  # between SL and TP
+        bus.set_price("BTC_USDT", Decimal("111"))
+        assert mon.scan_once() == 1
+        ev = bus.event_queue.get_nowait()
+        assert ev.snapshot["reason"] == "TAKE_PROFIT" and ev.source == "LOCAL_TP"
+        assert mon.scan_once() == 0  # one-shot
+
+        bus.hard_stops[2] = HardStop(position_id=2, symbol="ETH_USDT", side="SHORT",
+                                     stop_price=Decimal("105"), take_profit=Decimal("90"))
+        bus.set_price("ETH_USDT", Decimal("89"))
+        assert mon.scan_once() == 1
+        assert bus.event_queue.get_nowait().snapshot["reason"] == "TAKE_PROFIT"
+
+        bus.hard_stops[3] = HardStop(position_id=3, symbol="SOL_USDT", side="LONG", stop_price=Decimal("95"),
+                                     take_profit=Decimal("110"))
+        bus.set_price("SOL_USDT", Decimal("94"))
+        assert mon.scan_once() == 1
+        assert bus.event_queue.get_nowait().snapshot["reason"] == "STOP_LOSS"
+
+
+async def _backtest_reverse_exit_is_opt_in() -> None:
+    from app.backtest import engine as bt
+
+    candles = [{"ts": 1000 + i, "open": 100, "high": 100, "low": 100, "close": 100, "volume": 1} for i in range(48)]
+
+    def fake_eval(_type: str, _params: dict, cs: list, _mt: str) -> dict[str, Any]:
+        n = len(cs) - 1
+        sig = "LONG" if n == 40 else ("SHORT" if n == 41 else "NONE")
+        return {"signal": sig, "indicators": {"atr": 1.0, "close": 100.0}}
+
+    with patch.object(bt, "evaluate_strategy", fake_eval):
+        default = bt._replay("X", {}, candles, "futures", 10000, 0.01, 0, 0)
+        opt_in = bt._replay("X", {"exit_on_reverse_signal": True}, candles, "futures", 10000, 0.01, 0, 0)
+    assert default["trade_count"] == 0, default["trade_count"]
+    assert opt_in["trade_count"] == 1, opt_in["trade_count"]
+
+
+# ------------------------------------------------------------------ G-02 / G-05 reconciler
+def _patch_exchange(*, positions: list, price_orders: dict[str, dict], history: list | None = None,
+                    cancelled: list | None = None, rearm: list | None = None):
+    async def get_positions(_s: Any) -> list:
+        return positions
+
+    async def open_orders(_s: Any, symbol: Any = None) -> list:
+        return []
+
+    async def get_price_order(_s: Any, oid: str) -> Any:
+        return price_orders.get(oid)
+
+    async def get_position_close(_s: Any, symbol: str, limit: int = 20) -> list:
+        return history or []
+
+    async def cancel_price_order(_s: Any, oid: str) -> dict[str, Any]:
+        if cancelled is not None:
+            cancelled.append(oid)
+        return {"ok": True}
+
+    async def place_price_order(_s: Any, **kw: Any) -> dict[str, Any]:
+        if rearm is not None:
+            rearm.append(kw)
+        return {"ok": True, "id": "rearmed-1"}
+
+    stack = contextlib.ExitStack()
+    for name, fn in (
+        ("get_positions", get_positions),
+        ("list_open_orders", open_orders),
+        ("get_price_order", get_price_order),
+        ("get_position_close", get_position_close),
+        ("cancel_price_order", cancel_price_order),
+        ("place_price_order", place_price_order),
+    ):
+        stack.enter_context(patch.object(gate_client, name, fn))
+    return stack
+
+
+async def _reconciler_books_exchange_take_profit() -> None:
+    cancelled: list[str] = []
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        pos = _long(st.id, protection_order_id="p-sl", take_profit_order_id="p-tp")
+        s.add(pos)
+        await s.commit()
+        pid, sid = pos.id, st.id
+        with capture_notifier() as emitted, _patch_exchange(
+            positions=[],
+            price_orders={
+                "p-tp": {"status": "finished", "finish_as": "succeeded"},
+                "p-sl": {"status": "open"},
+            },
+            cancelled=cancelled,
+        ):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"] and result["drift_count"] == 0, result
+        assert any(a["action"] == "CLOSED_BY_EXCHANGE" for a in result["actions"])
+        async with Session() as chk:
+            p = await chk.get(Position, pid)
+            strategy = await chk.get(Strategy, sid)
+            assert p.status == "CLOSED" and p.close_reason == "TAKE_PROFIT_EXCHANGE"
+            assert Decimal(p.realized_pnl) == Decimal("20") and Decimal(p.exit_price) == Decimal("110")
+            assert strategy.status == "RUNNING", "exchange SL/TP must not pause the strategy"
+            assert Decimal(strategy.realized_pnl) == Decimal("20") and strategy.win_trades == 1
+        assert cancelled == ["p-sl"], cancelled
+        assert not [e for e in emitted if e["event_key"] == "RECONCILE_DRIFT"]
+
+
+async def _reconciler_detects_liquidation_from_history() -> None:
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        pos = _long(protection_order_id="p-sl")
+        s.add(pos)
+        await s.commit()
+        pid = pos.id
+        hist = [{"time": time.time() + 10, "side": "long", "pnl": "-30", "text": "liq", "short_price": "90"}]
+        with capture_notifier() as emitted, _patch_exchange(
+            positions=[], price_orders={"p-sl": {"status": "open"}}, history=hist
+        ):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"], result
+        async with Session() as chk:
+            p = await chk.get(Position, pid)
+            assert p.status == "CLOSED" and p.close_reason == "LIQUIDATION"
+            assert Decimal(p.realized_pnl) == Decimal("-30") and Decimal(p.exit_price) == Decimal("90")
+        assert any(e["event_key"] == "POSITION_LIQUIDATED" and e["level"] == "P0" for e in emitted)
+
+
+async def _reconciler_unexplained_missing_position_is_still_drift() -> None:
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        s.add(_long(st.id, protection_order_id="p-sl"))
+        await s.commit()
+        sid = st.id
+        with capture_notifier(), _patch_exchange(positions=[], price_orders={"p-sl": {"status": "open"}}):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert not result["ok"] and result["drift_count"] == 1
+        async with Session() as chk:
+            assert (await chk.get(Strategy, sid)).status == "PAUSED"
+
+
+REMOTE_LONG = {
+    "symbol": "BTC_USDT", "side": "LONG", "quantity": "3", "entry_price": "100", "leverage": "2",
+    "position_mode": "single", "pos_margin_mode": "cross",
+}
+
+
+async def _reconciler_adopts_late_filled_entry() -> None:
+    rearm: list[dict] = []
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        old = datetime.utcnow() - timedelta(minutes=5)
+        s.add(TradeOrder(
+            client_order_id="t-gat-late1", strategy_id=st.id, symbol="BTC_USDT", side="BUY",
+            exec_channel="GATE_API", quantity=Decimal("3"), price=Decimal("100"),
+            stop_loss=Decimal("95"), take_profit=Decimal("110"), status="ACKNOWLEDGED",
+            submitted_at=old, created_at=old,
+            protection_json={"stop_order_id": "s1", "tp_order_id": "t1", "contract_multiplier": "1"},
+        ))
+        s.add(OrderIntent(client_order_id="t-gat-late1", symbol="BTC_USDT", side="BUY", status="ACKED"))
+        await s.commit()
+        bus.hard_stops[hash("t-gat-late1") & 0x7FFFFFFF] = HardStop(
+            position_id=hash("t-gat-late1") & 0x7FFFFFFF, symbol="BTC_USDT", side="LONG", stop_price=Decimal("95")
+        )
+        with capture_notifier() as emitted, _patch_exchange(
+            positions=[REMOTE_LONG],
+            price_orders={"s1": {"status": "open"}, "t1": {"status": "open"}},
+            rearm=rearm,
+        ):
+            result = await recon_mod.reconciler.run(trigger="EVENT", symbol="BTC_USDT")
+        assert result["ok"] and result["drift_count"] == 0, result
+        assert any(a["action"] == "ORPHAN_ADOPTED" for a in result["actions"])
+        assert not rearm, "protection ids from the order must be reused, not re-armed"
+        async with Session() as chk:
+            pos = await chk.scalar(select(Position))
+            order = await chk.scalar(select(TradeOrder))
+            intent = await chk.scalar(select(OrderIntent))
+            assert pos.status == "OPEN" and pos.strategy_id == st.id and pos.quantity == Decimal("3")
+            assert pos.protection_order_id == "s1" and pos.take_profit_order_id == "t1"
+            assert pos.stop_loss_price == Decimal("95") and pos.take_profit_price == Decimal("110")
+            assert order.status == "FILLED" and intent.status == "FILLED"
+            hs = bus.hard_stops[pos.id]
+            assert hs.take_profit == Decimal("110") and hs.stop_price == Decimal("95")
+            assert (hash("t-gat-late1") & 0x7FFFFFFF) not in bus.hard_stops
+        assert [e for e in emitted if e["event_key"] == "ORPHAN_ADOPTED"]
+
+        # second run: already linked -> no duplicate adoption
+        with capture_notifier(), _patch_exchange(positions=[REMOTE_LONG], price_orders={"s1": {"status": "open"}}):
+            again = await recon_mod.reconciler.run(trigger="EVENT", symbol="BTC_USDT")
+        assert again["ok"]
+        async with Session() as chk:
+            assert len((await chk.scalars(select(Position))).all()) == 1
+
+
+async def _reconciler_adoption_rearms_dead_stop() -> None:
+    rearm: list[dict] = []
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        old = datetime.utcnow() - timedelta(minutes=5)
+        s.add(TradeOrder(
+            client_order_id="t-gat-late2", symbol="BTC_USDT", side="BUY", exec_channel="GATE_API",
+            quantity=Decimal("3"), price=Decimal("100"), stop_loss=Decimal("95"), status="CANCELED",
+            submitted_at=old, created_at=old, protection_json={"stop_order_id": "dead"},
+        ))
+        await s.commit()
+        with capture_notifier(), _patch_exchange(
+            positions=[REMOTE_LONG], price_orders={"dead": {"status": "finished"}}, rearm=rearm
+        ):
+            result = await recon_mod.reconciler.run(trigger="EVENT")
+        assert result["ok"], result
+        assert len(rearm) == 1 and rearm[0]["trigger_price"] == Decimal("95")
+        async with Session() as chk:
+            assert (await chk.scalar(select(Position))).protection_order_id == "rearmed-1"
+
+
+async def _reconciler_unmatched_orphan_alerts_and_optionally_flattens() -> None:
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        with capture_notifier() as emitted, _patch_exchange(positions=[REMOTE_LONG], price_orders={}):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert not result["ok"] and result["drift_count"] == 1
+        assert [e for e in emitted if e["event_key"] == "ORPHAN_POSITION" and e["level"] == "P0"]
+        assert not any("auto_flatten" in a for a in result["actions"])
+
+    closed: list[dict] = []
+
+    async def fake_close(_s: Any, **kw: Any) -> dict[str, Any]:
+        closed.append(kw)
+        return {"ok": True, "exchange_order_id": "x1"}
+
+    async with env(execution_mode="TESTNET", mock_market=False, auto_flatten_on_drift=True) as (s, settings, Session):
+        with capture_notifier(), _patch_exchange(positions=[REMOTE_LONG], price_orders={}), patch.object(
+            gate_client, "close_position", fake_close
+        ):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert closed and closed[0]["symbol"] == "BTC_USDT" and closed[0]["quantity"] == Decimal("3")
+        assert result["actions"][0]["auto_flatten"] == "OK"
+        async with Session() as chk:
+            o = await chk.scalar(select(TradeOrder).where(TradeOrder.exec_channel == "AUTO_FLATTEN"))
+            assert o is not None and o.status == "FILLED"
+
+
+# ------------------------------------------------------------------ G-06 ingestion
+async def _ingest_orders_and_trades() -> None:
+    async with env() as (s, settings, Session):
+        s.add(TradeOrder(client_order_id="t-gat-abc123", symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
+                         quantity=Decimal("5"), exec_channel="GATE_API"))
+        s.add(OrderIntent(client_order_id="t-gat-abc123", symbol="BTC_USDT", side="BUY", status="ACKED"))
+        s.add(TradeOrder(client_order_id="t-fst-close1", symbol="BTC_USDT", side="SELL", status="FILLED",
+                         quantity=Decimal("5"), exec_channel="LOCAL_STOP", realized_pnl=Decimal("-10"),
+                         exchange_order_id="888"))
+        await s.commit()
+
+        n = await fill_ingest.ingest_orders([
+            {"id": 777, "text": "t-gat-abc123", "contract": "BTC_USDT", "size": 5, "left": 2,
+             "fill_price": "101", "status": "open"}
+        ])
+        assert n == 1
+        async with Session() as chk:
+            o = await chk.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-abc123"))
+            assert o.status == "PARTIALLY_FILLED" and o.filled_quantity == Decimal("3")
+            assert o.exchange_order_id == "777"
+
+        await fill_ingest.ingest_orders([
+            {"id": 777, "text": "t-gat-abc123", "contract": "BTC_USDT", "size": 5, "left": 0,
+             "fill_price": "101", "status": "finished", "finish_as": "filled"}
+        ])
+        trades = [{"id": 9001, "order_id": 777, "contract": "BTC_USDT", "size": 5, "price": "101", "fee": "0.05",
+                   "create_time_ms": int(time.time() * 1000)}]
+        assert await fill_ingest.ingest_user_trades(trades) == 1
+        assert await fill_ingest.ingest_user_trades(trades) == 0  # replay is deduped
+        async with Session() as chk:
+            o = await chk.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-abc123"))
+            intent = await chk.scalar(select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-abc123"))
+            fills = (await chk.scalars(select(TradeFill))).all()
+            assert o.status == "FILLED" and o.average_fill_price == Decimal("101") and o.filled_quantity == 5
+            assert intent.status == "FILLED"
+            assert len(fills) == 1 and Decimal(o.fee_amount) == Decimal("0.05")
+
+        # fee on a system close order is deducted from the already-booked PnL
+        await fill_ingest.ingest_user_trades([
+            {"id": 9002, "order_id": 888, "contract": "BTC_USDT", "size": -5, "price": "99", "fee": "0.05"}
+        ])
+        async with Session() as chk:
+            c = await chk.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-fst-close1"))
+            assert Decimal(c.realized_pnl) == Decimal("-10.05")
+
+        # cancelled-without-fill
+        s.add(TradeOrder(client_order_id="t-gat-cxl1", symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
+                         quantity=Decimal("1"), exec_channel="GATE_API"))
+        await s.commit()
+        await fill_ingest.ingest_orders([
+            {"id": 55, "text": "t-gat-cxl1", "contract": "BTC_USDT", "size": 1, "left": 1, "status": "finished",
+             "finish_as": "cancelled"}
+        ])
+        async with Session() as chk:
+            c = await chk.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-cxl1"))
+            assert c.status == "CANCELED" and c.cancel_reason == "cancelled"
+
+
+# ------------------------------------------------------------------ G-07 kill switch
+async def _kill_switch_cancels_on_exchange() -> None:
+    calls: list[str] = []
+
+    async def fake_cancel(_s: Any, coid: str, exchange_order_id: Any = None) -> dict[str, Any]:
+        calls.append(str(exchange_order_id))
+        return {"ok": str(exchange_order_id) == "100"}
+
+    async def fake_open(_s: Any, symbol: Any = None) -> list:
+        return [
+            {"id": 100, "text": "t-gat-a"},
+            {"id": 200, "text": "t-gat-b"},
+            {"id": 300, "text": "web"},
+            {"id": 400, "text": "t-sl-x", "is_reduce_only": True},
+        ]
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        for coid, eid in (("t-gat-a", "100"), ("t-gat-b", "200")):
+            s.add(TradeOrder(client_order_id=coid, symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
+                             exchange_order_id=eid, exec_channel="GATE_API"))
+        await s.commit()
+        with capture_notifier() as emitted, patch.object(gate_client, "cancel_order", fake_cancel), patch.object(
+            gate_client, "list_open_orders", fake_open
+        ):
+            summary = await ks.cancel_entry_orders(s, settings)
+            await s.commit()
+        assert sorted(calls) == ["100", "200"], calls  # never foreign (300) nor reduce-only (400)
+        assert summary["remote_canceled"] == 1 and summary["remote_failed"] == 1 and summary["foreign_skipped"] == 1
+        a = await s.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-a"))
+        b = await s.scalar(select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-b"))
+        assert a.status == "CANCELED" and a.cancel_reason == "KILL_SWITCH"
+        assert b.status == "UNKNOWN", "failed exchange cancel must not be recorded as cancelled"
+        assert [e for e in emitted if e["event_key"] == "KILL_SWITCH_CANCEL_FAILED" and e["level"] == "P0"]
+
+
+async def _kill_switch_dry_run_and_list_failure() -> None:
+    async with env() as (s, settings, _):
+        s.add(TradeOrder(client_order_id="t-gat-d", symbol="BTC_USDT", side="BUY", status="SUBMITTING",
+                         exec_channel="GATE_API"))
+        await s.commit()
+        summary = await ks.cancel_entry_orders(s, settings)
+        assert summary["local_canceled"] == 1
+
+    async def boom(_s: Any, symbol: Any = None) -> list:
+        raise RuntimeError("gate down")
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        s.add(TradeOrder(client_order_id="t-gat-e", symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
+                         exchange_order_id="1", exec_channel="GATE_API"))
+        await s.commit()
+        with capture_notifier() as emitted, patch.object(gate_client, "list_open_orders", boom):
+            summary = await ks.cancel_entry_orders(s, settings)
+        o = await s.scalar(select(TradeOrder))
+        assert summary["error"] and o.status == "ACKNOWLEDGED", "local state untouched when exchange unreachable"
+        assert emitted and emitted[0]["level"] == "P0"
+
+
+# ------------------------------------------------------------------ orchestrator wiring
+def _event(event_type: str, symbol: str, strategy_id: int | None, snapshot: dict, source: str):
+    from app.core.shared_bus import MarketEvent
+
+    return MarketEvent(
+        event_id="e-" + str(time.time()), event_type=event_type, symbol=symbol, market_type="futures",
+        timeframe="15m", strategy_id=strategy_id, strategy_version=1, exchange_event_time=time.time(),
+        received_at=time.time(), snapshot=snapshot, source=source,
+    )
+
+
+async def _orchestrator_local_tp_and_reverse_exit() -> None:
+    from app.core import trading_orchestrator as orch
+
+    async with env() as (s, settings, Session):
+        st = _strategy()
+        st.params_json = {"exit_on_reverse_signal": True}
+        st.enable_ai_filter = False
+        s.add(st)
+        await s.flush()
+        tp_pos = _long(st.id, symbol="BTC_USDT")
+        rv_pos = _long(st.id, symbol="ETH_USDT", entry_price=Decimal("100"))
+        s.add_all([tp_pos, rv_pos])
+        await s.commit()
+        tp_id, rv_id, sid = tp_pos.id, rv_pos.id, st.id
+
+        with patch.object(orch, "SessionLocal", Session), capture_notifier():
+            # local TP -> channel LOCAL_TP, PnL booked at the observed mark
+            await orch.trading_orchestrator._handle_event(
+                _event("STOP", "BTC_USDT", None,
+                       {"position_id": tp_id, "reason": "TAKE_PROFIT", "mark": "111"}, "LOCAL_TP")
+            )
+            # reverse signal on ETH strategy position (strategy symbol is BTC -> use ETH strategy row)
+            st2 = await s.get(Strategy, sid)
+            st2.symbol = "ETH_USDT"
+            await s.commit()
+            bus.set_price("ETH_USDT", Decimal("90"))
+            await orch.trading_orchestrator._handle_event(
+                _event("FAST_SIGNAL", "ETH_USDT", sid,
+                       {"signal": "SHORT", "indicators": {"close": 90, "atr": 1}}, "FAST_SIGNAL")
+            )
+        async with Session() as chk:
+            p1 = await chk.get(Position, tp_id)
+            p2 = await chk.get(Position, rv_id)
+            assert p1.status == "CLOSED" and p1.close_reason == "TAKE_PROFIT_LOCAL"
+            assert Decimal(p1.realized_pnl) == Decimal("22")
+            assert p2.status == "CLOSED" and p2.close_reason == "REVERSE_SIGNAL"
+            assert Decimal(p2.realized_pnl) == Decimal("-20")
+            chans = {o.exec_channel for o in (await chk.scalars(select(TradeOrder))).all()}
+            assert {"LOCAL_TP", "SIGNAL_EXIT"} <= chans, chans
+            assert Decimal((await chk.get(Strategy, sid)).realized_pnl) == Decimal("2")
+
+
+# ------------------------------------------------------------------ follow-ups: fees / funding / slippage / margin reduce
+async def _pnl_includes_entry_fee_and_funding() -> None:
+    async def funding(_s: Any, symbol: str, since: float) -> Decimal:
+        return Decimal("-0.5")
+
+    async def cancel(_s: Any, oid: str) -> dict[str, Any]:
+        return {"ok": True}
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        s.add(TradeOrder(client_order_id="t-gat-entry", symbol="BTC_USDT", side="BUY", status="FILLED",
+                         quantity=Decimal("2"), filled_quantity=Decimal("2"), fee_amount=Decimal("0.3"),
+                         exec_channel="GATE_API"))
+        pos = _long(entry_order_id="t-gat-entry", opened_at=datetime.utcnow() - timedelta(hours=1))
+        s.add(pos)
+        await s.flush()
+        with patch.object(gate_client, "get_funding_paid", funding), patch.object(
+            gate_client, "cancel_price_order", cancel
+        ):
+            pnl = await finalize_close(s, settings, pos, exit_price=Decimal("110"), reason="T",
+                                       channel="LOCAL_TP", fee=Decimal("0.2"))
+        assert pnl == Decimal("20") - Decimal("0.2") - Decimal("0.3") - Decimal("0.5"), pnl
+
+        # partial close: entry fee prorated, funding not charged until the final close
+        pos2 = _long(entry_order_id="t-gat-entry", opened_at=datetime.utcnow())
+        s.add(pos2)
+        await s.flush()
+        with patch.object(gate_client, "get_funding_paid", funding):
+            pnl2 = await finalize_close(s, settings, pos2, exit_price=Decimal("110"), reason="T",
+                                        channel="NEWS_INTEL", quantity=Decimal("1"), full=False)
+        assert pnl2 == Decimal("10") - Decimal("0.15"), pnl2
+        assert pos2.status == "OPEN"
+
+
+async def _slippage_monitor_alerts_but_never_blocks() -> None:
+    async def ok(*a: Any, **k: Any) -> dict[str, Any]:
+        return {"ok": True, "status": "FILLED", "average_fill_price": "90"}
+
+    async with env(max_slippage_pct=Decimal("0.01")) as (s, settings, _):
+        pos = _long()
+        s.add(pos)
+        await s.flush()
+        with capture_notifier() as emitted, patch.object(gate_client, "close_position", ok):
+            res = await close_position_market(
+                s, settings, pos, reason="T", channel="LOCAL_STOP", exit_hint=Decimal("95")
+            )
+        assert res["ok"] and pos.status == "CLOSED"  # 5.3% slip: closed anyway
+        assert [e for e in emitted if e["event_key"] == "SLIPPAGE_EXCEEDED"]
+
+
+async def _margin_auto_reduce() -> None:
+    from app.core import position_closer as pc
+
+    closed: list[dict] = []
+
+    async def fake_close(_s: Any, **kw: Any) -> dict[str, Any]:
+        closed.append(kw)
+        return {"ok": True, "status": "FILLED", "exchange_order_id": "m1"}
+
+    async def cancel(_s: Any, oid: str) -> dict[str, Any]:
+        return {"ok": True}
+
+    async def meta(symbol: str, settings: Any = None) -> dict[str, Any]:
+        return {"contract_multiplier": "1", "qty_step": "1", "min_qty": "1"}
+
+    # disabled by default
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        s.add(_long(quantity=Decimal("10")))
+        await s.commit()
+        pc._last_margin_reduce_ts = 0.0
+        assert await pc.reduce_for_margin(s, settings) is None
+
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True,
+                   margin_reduce_ratio=Decimal("0.5")) as (s, settings, _):
+        big = _long(quantity=Decimal("10"), symbol="BTC_USDT")
+        small = _long(quantity=Decimal("2"), symbol="ETH_USDT")
+        s.add_all([big, small])
+        await s.commit()
+        bus.hard_stops[big.id] = HardStop(position_id=big.id, symbol="BTC_USDT", side="LONG",
+                                          stop_price=Decimal("95"), quantity=Decimal("10"))
+        pc._last_margin_reduce_ts = 0.0
+        with capture_notifier() as emitted, patch.object(gate_client, "close_position", fake_close), patch.object(
+            gate_client, "get_market_meta", meta
+        ), patch.object(gate_client, "cancel_price_order", cancel):
+            action = await pc.reduce_for_margin(s, settings)
+            again = await pc.reduce_for_margin(s, settings)  # inside cooldown
+        assert action and action["ok"] and not action["full"] and action["cut"] == "5"
+        assert again is None
+        assert closed[0]["symbol"] == "BTC_USDT" and closed[0]["quantity"] == Decimal("5")
+        assert big.quantity == Decimal("5") and big.status == "OPEN" and small.quantity == Decimal("2")
+        assert bus.hard_stops[big.id].quantity == Decimal("5")
+        assert [e for e in emitted if e["event_key"] == "MARGIN_AUTO_REDUCE" and e["level"] == "P0"]
+        order = await s.scalar(select(TradeOrder).where(TradeOrder.exec_channel == "MARGIN_REDUCE"))
+        assert order.status == "FILLED" and order.realized_pnl is not None
+        pc._last_margin_reduce_ts = 0.0
+
+
+TESTS = [
+    _pnl_includes_entry_fee_and_funding,
+    _slippage_monitor_alerts_but_never_blocks,
+    _margin_auto_reduce,
+    _orchestrator_local_tp_and_reverse_exit,
+    _pnl_math,
+    _trading_day_boundary_uses_timezone,
+    _finalize_books_pnl_equity_strategy,
+    _finalize_cancels_residual_conditional_orders,
+    _close_market_failure_and_success,
+    _daily_loss_limit_now_sees_realised_losses,
+    _global_consecutive_losses_pause,
+    _drawdown_limit,
+    _unrealised_loss_limit,
+    _total_notional_cap,
+    _max_open_orders,
+    _margin_state_blocks_opens,
+    _funding_cost_budget_and_stale_data,
+    _stop_monitor_local_take_profit,
+    _backtest_reverse_exit_is_opt_in,
+    _reconciler_books_exchange_take_profit,
+    _reconciler_detects_liquidation_from_history,
+    _reconciler_unexplained_missing_position_is_still_drift,
+    _reconciler_adopts_late_filled_entry,
+    _reconciler_adoption_rearms_dead_stop,
+    _reconciler_unmatched_orphan_alerts_and_optionally_flattens,
+    _ingest_orders_and_trades,
+    _kill_switch_cancels_on_exchange,
+    _kill_switch_dry_run_and_list_failure,
+]
+
+
+def test_all_p0() -> None:
+    for fn in TESTS:
+        try:
+            asyncio.run(fn())
+        except Exception as exc:  # noqa: BLE001
+            raise AssertionError(f"{fn.__name__}: {exc!r}") from exc
+
+
+if __name__ == "__main__":
+    import sys
+    import traceback
+
+    failed = 0
+    for fn in TESTS:
+        try:
+            asyncio.run(fn())
+            print("PASS", fn.__name__)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print("FAIL", fn.__name__, repr(exc))
+            traceback.print_exc()
+    sys.exit(1 if failed else 0)

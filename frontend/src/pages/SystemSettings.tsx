@@ -1,0 +1,313 @@
+import { useEffect, useState } from "react";
+import { Button, Card, Form, Input, InputNumber, Select, Space, Switch, Tag, Typography, message } from "antd";
+import { getAutoSizeChecklist, getSettings, probeAutoSize, putSettings, testGate, testOpenAI } from "../api/client";
+
+const PROVIDER_PRESETS: Record<string, { base_url: string; model: string }> = {
+  openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-reasoner" },
+};
+
+export default function SystemSettings() {
+  const [form] = Form.useForm();
+  const [loading, setLoading] = useState(false);
+  const [info, setInfo] = useState<Record<string, any>>({});
+
+  // Shows whether a credential is stored and its masked value (never the full secret).
+  const keyStatus = (mask?: string | null) =>
+    mask ? (
+      <span>
+        <Tag color="green">已配置</Tag>
+        <Typography.Text code>{mask}</Typography.Text>
+        <Typography.Text type="secondary">（留空表示不修改）</Typography.Text>
+      </span>
+    ) : (
+      <Tag color="red">未配置</Tag>
+    );
+
+  const load = async () => {
+    const s = await getSettings();
+    setInfo(s);
+    form.setFieldsValue({
+      ...s,
+      openai_api_key: "",
+      gate_testnet_api_key: "",
+      gate_testnet_api_secret: "",
+      gate_live_api_key: "",
+      gate_live_api_secret: "",
+      confirm_live: "",
+    });
+  };
+
+  useEffect(() => {
+    load().catch(console.error);
+  }, []);
+
+  const save = async () => {
+    const values = await form.validateFields();
+    const body: Record<string, unknown> = { ...values };
+    delete body.openai_api_key_configured;
+    delete body.openai_api_key_mask;
+    delete body.gate_testnet_configured;
+    delete body.gate_live_configured;
+    for (const k of Object.keys(body)) if (k.endsWith("_mask")) delete body[k];
+    delete body.gate_status;
+    delete body.ai_calls_used_today;
+    delete body.ai_tokens_used_today;
+    delete body.ai_cost_used_today_usd;
+    delete body.boot_stage;
+    delete body.bind_host;
+    for (const k of [
+      "openai_api_key",
+      "gate_testnet_api_key",
+      "gate_testnet_api_secret",
+      "gate_live_api_key",
+      "gate_live_api_secret",
+      "confirm_live",
+    ]) {
+      if (!body[k]) delete body[k];
+    }
+    setLoading(true);
+    try {
+      const res = await putSettings(body);
+      if (!res.ok) throw new Error(res.message || "save failed");
+      message.success("设置已保存");
+      await load();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e.message || "保存失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="page-wrap">
+      <Typography.Paragraph type="secondary">
+        本机免登录，仅 127.0.0.1 可访问。交易经 Gate REST/WS 直连，无 MCP。
+      </Typography.Paragraph>
+      <Form form={form} layout="vertical" onFinish={save}>
+        <Card title="卡片一：交易模式与行情源" style={{ marginBottom: 12 }}>
+          <Form.Item name="execution_mode" label="执行模式">
+            <Select options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v }))} />
+          </Form.Item>
+          <Form.Item name="mock_market" label="Mock 仿真行情" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+          <Form.Item name="confirm_live" label="切 Live 确认（输入 CONFIRM LIVE）">
+            <Input placeholder="CONFIRM LIVE" />
+          </Form.Item>
+        </Card>
+
+        <Card title="卡片二：全局硬风控红线（v1.0.5）" style={{ marginBottom: 12 }}>
+          <Space wrap size="large">
+            <Form.Item name="account_equity_usdt" label="Dry-Run 权益">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="daily_loss_limit_pct" label="日亏熔断比例">
+              <InputNumber style={{ width: 160 }} step={0.01} min={0.01} max={0.05} />
+            </Form.Item>
+            <Form.Item name="strategy_daily_loss_pct" label="单策略日亏比例">
+              <InputNumber style={{ width: 160 }} step={0.01} min={0.01} max={0.03} />
+            </Form.Item>
+            <Form.Item name="max_open_positions" label="最大持仓数">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="max_leverage" label="最大杠杆">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="max_exposure_multiple" label="敞口倍数">
+              <InputNumber style={{ width: 160 }} step={0.1} />
+            </Form.Item>
+            <Form.Item name="max_price_deviation_pct" label="限价偏离阈值">
+              <InputNumber style={{ width: 160 }} step={0.001} />
+            </Form.Item>
+            <Form.Item name="max_slippage_pct" label="市价滑点保护">
+              <InputNumber style={{ width: 160 }} step={0.001} />
+            </Form.Item>
+            <Form.Item name="max_unprotected_ms" label="无保护窗口 ms">
+              <InputNumber style={{ width: 160 }} min={500} max={3000} />
+            </Form.Item>
+            <Form.Item name="funding_rate_max" label="资金费拒开阈值">
+              <InputNumber style={{ width: 160 }} step={0.0001} />
+            </Form.Item>
+            <Form.Item name="cooldown_seconds" label="冷却秒数">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="auto_flatten_on_drift" label="漂移自动平仓" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item
+              name="margin_auto_reduce"
+              label="保证金不足自动降仓"
+              valuePropName="checked"
+              tooltip="保证金率低于 margin_ratio_reduce 时，自动市价减掉名义最大的仓位的一部分（默认关闭，仅 TESTNET/LIVE）"
+            >
+              <Switch />
+            </Form.Item>
+            <Form.Item name="margin_reduce_ratio" label="自动降仓比例">
+              <InputNumber style={{ width: 160 }} min={0.1} max={1} step={0.1} />
+            </Form.Item>
+          </Space>
+        </Card>
+
+        <Card title="卡片三：AI 调用预算" style={{ marginBottom: 12 }}>
+          <Space wrap size="large">
+            <Form.Item name="ai_max_calls_per_minute" label="每分钟调用">
+              <InputNumber style={{ width: 140 }} />
+            </Form.Item>
+            <Form.Item name="ai_max_concurrency" label="并发">
+              <InputNumber style={{ width: 140 }} />
+            </Form.Item>
+            <Form.Item name="ai_daily_call_limit" label="日调用上限">
+              <InputNumber style={{ width: 140 }} />
+            </Form.Item>
+            <Form.Item name="ai_daily_token_limit" label="日 Token 上限">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="ai_daily_cost_limit_usd" label="日费用上限 USD">
+              <InputNumber style={{ width: 140 }} />
+            </Form.Item>
+            <Form.Item name="ai_timeout_ms" label="AI 超时 ms">
+              <InputNumber style={{ width: 140 }} min={1000} max={30000} />
+            </Form.Item>
+            <Form.Item name="ai_failure_policy" label="AI 故障策略">
+              <Select options={["BLOCK_OPEN", "LOCAL_RULES"].map((v) => ({ value: v }))} />
+            </Form.Item>
+          </Space>
+        </Card>
+
+        <Card title="卡片四：Gate 写入限流与优先级" style={{ marginBottom: 12 }}>
+          <Space wrap size="large">
+            <Form.Item name="gate_write_min_interval_ms" label="下单最小间隔 ms（≥10）">
+              <InputNumber style={{ width: 160 }} min={10} />
+            </Form.Item>
+            <Form.Item name="gate_cancel_min_interval_ms" label="撤单最小间隔 ms（≥5）">
+              <InputNumber style={{ width: 160 }} min={5} />
+            </Form.Item>
+            <Form.Item name="gate_rate_limit_backoff_ms" label="429 退避 ms">
+              <InputNumber style={{ width: 160 }} />
+            </Form.Item>
+            <Form.Item name="protective_order_priority" label="保护性平仓优先" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+          </Space>
+        </Card>
+
+        <Card title="卡片五：AI 供应商与 Gate 连接" style={{ marginBottom: 12 }}>
+          <Form.Item name="ai_provider" label="AI 供应商">
+            <Select
+              options={[
+                { value: "openai", label: "OpenAI" },
+                { value: "deepseek", label: "DeepSeek" },
+              ]}
+              onChange={(v) => {
+                const preset = PROVIDER_PRESETS[v];
+                if (preset) {
+                  form.setFieldsValue({ openai_base_url: preset.base_url, openai_model: preset.model });
+                }
+              }}
+            />
+          </Form.Item>
+          <Form.Item name="openai_api_key" label="AI API Key" extra={keyStatus(info.openai_api_key_mask)}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item name="openai_base_url" label="Base URL">
+            <Input />
+          </Form.Item>
+          <Form.Item name="openai_model" label="模型名">
+            <Input />
+          </Form.Item>
+          <Space style={{ marginBottom: 16 }}>
+            <Button
+              onClick={async () => {
+                const res = await testOpenAI();
+                if (res.ok) message.success(`AI OK ${res.data.provider}/${res.data.model} ${res.data.latency_ms}ms`);
+                else message.error(res.data?.error || res.message || "AI 测试失败");
+              }}
+            >
+              测试 AI 连通性
+            </Button>
+          </Space>
+
+          <Form.Item name="gate_testnet_base_url" label="Gate Testnet Base URL">
+            <Input />
+          </Form.Item>
+          <Form.Item name="gate_live_base_url" label="Gate Live Base URL">
+            <Input />
+          </Form.Item>
+          <Form.Item name="gate_testnet_api_key" label="Testnet API Key" extra={keyStatus(info.gate_testnet_api_key_mask)}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item name="gate_testnet_api_secret" label="Testnet API Secret" extra={keyStatus(info.gate_testnet_api_secret_mask)}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item name="gate_live_api_key" label="Live API Key" extra={keyStatus(info.gate_live_api_key_mask)}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item name="gate_live_api_secret" label="Live API Secret" extra={keyStatus(info.gate_live_api_secret_mask)}>
+            <Input.Password />
+          </Form.Item>
+          <Button
+            onClick={async () => {
+              const res = await testGate();
+              if (res.ok) {
+                const perm = res.data?.key_permissions;
+                message.success(
+                  `Gate ${res.data.status}` +
+                    (perm?.futures_read ? " · 合约只读OK" : "") +
+                    (res.data?.time_sync?.offset_ms != null
+                      ? ` · 时钟偏移 ${Math.round(res.data.time_sync.offset_ms)}ms`
+                      : "")
+                );
+              } else message.warning(res.data?.error || res.message || "Gate 未通过");
+            }}
+          >
+            测试 Gate 连通性（含时钟/权限）
+          </Button>
+          <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
+            Live Key 创建建议：只勾选合约交易、关闭提现、绑定 IP 白名单。
+          </Typography.Paragraph>
+        </Card>
+
+        <Card title="卡片六：告警配置" style={{ marginBottom: 12 }}>
+          <Form.Item name="alert_webhook_url" label="Webhook URL（可选）">
+            <Input placeholder="https://..." />
+          </Form.Item>
+          <Form.Item name="alert_silence_seconds" label="同类告警静默秒数">
+            <InputNumber style={{ width: 160 }} min={60} />
+          </Form.Item>
+        </Card>
+
+        <Card title="卡片七：条件单 auto_size Testnet 核对" style={{ marginBottom: 12 }}>
+          <Typography.Paragraph type="secondary">
+            Live 前请在 Testnet 逐项核对 PRD §9.1；仅预览 payload 不会真实下单。
+          </Typography.Paragraph>
+          <Space>
+            <Button
+              onClick={async () => {
+                const data = await getAutoSizeChecklist();
+                message.info(`核对项 ${data.items?.length || 0} 条`);
+                console.log(data.items);
+              }}
+            >
+              查看核对清单
+            </Button>
+            <Button
+              onClick={async () => {
+                const res = await probeAutoSize({ dry_run_only: true, side: "LONG" });
+                if (res.ok) message.success("已生成 auto_size payload（见控制台）");
+                else message.error(res.message || "失败");
+                console.log(res.data);
+              }}
+            >
+              预览 auto_size Payload
+            </Button>
+          </Space>
+        </Card>
+
+        <Button type="primary" htmlType="submit" loading={loading}>
+          保存设置
+        </Button>
+      </Form>
+    </div>
+  );
+}

@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Deque, Dict, Optional
+
+
+@dataclass
+class MarketEvent:
+    event_id: str
+    event_type: str
+    symbol: str
+    market_type: str
+    timeframe: str
+    strategy_id: Optional[int]
+    strategy_version: Optional[int]
+    exchange_event_time: float
+    received_at: float
+    snapshot: Dict[str, Any] = field(default_factory=dict)
+    source: str = "FAST_SIGNAL"
+    run_id: Optional[str] = None
+
+
+@dataclass
+class HardStop:
+    position_id: int
+    symbol: str
+    side: str
+    stop_price: Decimal
+    price_type: str = "MARK"
+    quantity: Decimal = Decimal("0")
+    version: int = 1
+    one_shot: bool = False
+    take_profit: Optional[Decimal] = None
+
+
+class SharedStateBus:
+    def __init__(self, queue_maxsize: int = 1000) -> None:
+        self.latest_prices: Dict[str, Decimal] = {}
+        self.latest_marks: Dict[str, Decimal] = {}
+        self.price_ts_ms: Dict[str, int] = {}
+        self.klines: Dict[str, Deque[dict]] = defaultdict(lambda: deque(maxlen=500))
+        self.hard_stops: Dict[int, HardStop] = {}
+        self.symbol_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.event_queue: asyncio.Queue[MarketEvent] = asyncio.Queue(maxsize=queue_maxsize)
+        self.recent_events: Deque[dict] = deque(maxlen=50)
+        self.feed_heartbeat_ms: int = 0
+        self.orchestrator_heartbeat_ms: int = 0
+        self.reconcile_heartbeat_ms: int = 0
+        self.watchdog_heartbeat_ms: int = 0
+        self.market_source: str = "mock"
+        self.feed_latency_ms: float = 0.0
+        self.private_ws_status: str = "DISABLED"
+        self.boot_stage: str = "BOOTING"
+        self.trading_ready: bool = False
+        self.gate_status: str = "UNVERIFIED"
+        self.ai_budget_exhausted: bool = False
+        self.ai_circuit_open: bool = False
+        self.ai_circuit_until: float = 0.0
+        self.open_blocked_stale_market: bool = False
+        self.reconcile_ok: bool = False
+        # OK | WARN | REDUCE | LOW_AVAILABLE  (set by Reconciler from exchange account; RiskGuard blocks opens on REDUCE/LOW_AVAILABLE)
+        self.margin_state: str = "OK"
+        self.margin_ratio: Optional[float] = None
+        self.time_offset_ms: float = 0.0
+        self.rate_limit_hits_minute: int = 0
+        self.close_intent_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._dedupe: Dict[str, float] = {}
+        # NewsIntel runtime state (RiskGuard reads this; no network in hot path)
+        self.news_intel: Dict[str, Any] = {
+            "enabled": True,
+            "phase": "IDLE",
+            "data_trust": "OK",
+            "window_id": None,
+            "scope": None,
+            "symbols": [],
+            "active_events": [],
+            "constraints": {
+                "block_new_entries": False,
+                "cancel_open_orders": False,
+                "max_leverage": None,
+                "max_notional_multiple": None,
+                "slippage_guard": False,
+                "position_action": "none",
+            },
+            "lease_expires_at": None,
+            "lease_expired": False,
+            "recovery_fail_closed": False,
+            "updated_at": None,
+            "metrics": {
+                "blocks_total": 0,
+                "cancels_total": 0,
+                "cancel_latency_ms": 0.0,
+                "source_failures": 0,
+                "lease_expired_total": 0,
+                "recovery_fail_total": 0,
+            },
+        }
+
+    def touch_feed(self, latency_ms: float = 0.0) -> None:
+        self.feed_heartbeat_ms = int(time.time() * 1000)
+        self.feed_latency_ms = latency_ms
+
+    def touch_orchestrator(self) -> None:
+        self.orchestrator_heartbeat_ms = int(time.time() * 1000)
+
+    def touch_reconcile(self) -> None:
+        self.reconcile_heartbeat_ms = int(time.time() * 1000)
+
+    def touch_watchdog(self) -> None:
+        self.watchdog_heartbeat_ms = int(time.time() * 1000)
+
+    def set_price(self, symbol: str, last: Decimal, mark: Optional[Decimal] = None) -> None:
+        self.latest_prices[symbol] = last
+        self.latest_marks[symbol] = mark if mark is not None else last
+        self.price_ts_ms[symbol] = int(time.time() * 1000)
+
+    def append_kline(self, key: str, candle: dict) -> None:
+        buf = self.klines[key]
+        if buf and buf[-1]["ts"] == candle["ts"]:
+            buf[-1] = candle
+        else:
+            buf.append(candle)
+
+    def get_klines(self, symbol: str, timeframe: str) -> list[dict]:
+        return list(self.klines[f"{symbol}:{timeframe}"])
+
+    def push_event(self, event: MarketEvent, dedupe_key: Optional[str] = None) -> bool:
+        if dedupe_key:
+            now = time.time()
+            last = self._dedupe.get(dedupe_key)
+            if last and now - last < 1.0:
+                return False
+            self._dedupe[dedupe_key] = now
+        try:
+            self.event_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            if event.event_type in {"STOP", "CLOSE", "KILL"}:
+                # Drop oldest open-signal-ish item if possible by draining one and requeue
+                try:
+                    dropped = self.event_queue.get_nowait()
+                    if dropped.event_type in {"STOP", "CLOSE", "KILL"}:
+                        self.event_queue.put_nowait(dropped)
+                        self.event_queue.put_nowait(event)
+                    else:
+                        self.event_queue.put_nowait(event)
+                except Exception:
+                    return False
+            else:
+                return False
+        self.recent_events.appendleft(
+            {
+                "event_id": event.event_id,
+                "event_type": event.event_type,
+                "symbol": event.symbol,
+                "source": event.source,
+                "strategy_id": event.strategy_id,
+                "ts": event.received_at,
+                "snapshot": event.snapshot,
+            }
+        )
+        return True
+
+    def status_snapshot(self) -> dict:
+        now = int(time.time() * 1000)
+        return {
+            "boot_stage": self.boot_stage,
+            "trading_ready": self.trading_ready,
+            "market_source": self.market_source,
+            "feed_latency_ms": self.feed_latency_ms,
+            "feed_alive": now - self.feed_heartbeat_ms < 30000 if self.feed_heartbeat_ms else False,
+            "orchestrator_alive": now - self.orchestrator_heartbeat_ms < 30000
+            if self.orchestrator_heartbeat_ms
+            else False,
+            "reconcile_alive": now - self.reconcile_heartbeat_ms < 30000
+            if self.reconcile_heartbeat_ms
+            else False,
+            "gate_status": self.gate_status,
+            "private_ws_status": self.private_ws_status,
+            "ai_budget_exhausted": self.ai_budget_exhausted,
+            "ai_circuit_open": self.ai_circuit_open,
+            "open_blocked_stale_market": self.open_blocked_stale_market,
+            "reconcile_ok": self.reconcile_ok,
+            "time_offset_ms": self.time_offset_ms,
+            "watchdog_alive": now - self.watchdog_heartbeat_ms < 90000
+            if self.watchdog_heartbeat_ms
+            else False,
+            "queue_depth": self.event_queue.qsize(),
+            "recent_events": list(self.recent_events)[:20],
+            "latest_prices": {k: str(v) for k, v in self.latest_prices.items()},
+            "news_intel": {
+                "phase": self.news_intel.get("phase"),
+                "data_trust": self.news_intel.get("data_trust"),
+                "lease_ok": not bool(self.news_intel.get("lease_expired")),
+                "enabled": self.news_intel.get("enabled"),
+            },
+        }
+
+
+bus = SharedStateBus()
