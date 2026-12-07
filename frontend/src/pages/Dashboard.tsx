@@ -130,6 +130,23 @@ export default function Dashboard() {
             { title: "杠杆", dataIndex: "leverage" },
             { title: "浮动盈亏", dataIndex: "unrealized_pnl" },
             {
+              title: "强平价 / 距离",
+              render: (_: unknown, row: any) => {
+                const l = row.liq;
+                if (!l) return "-";
+                if (l.status === "UNKNOWN") return <Tag color="orange">强平价缺失</Tag>;
+                if (l.status === "FAR") return <Tag color="green">远离强平</Tag>;
+                const color = { NORMAL: "green", WATCH: "gold", WARN: "orange", CRITICAL: "red", FLATTEN: "red" }[
+                  l.level as string
+                ];
+                return (
+                  <span>
+                    {Number(l.liq_price).toFixed(2)} <Tag color={color}>{l.room_pct.toFixed(2)}%</Tag>
+                  </span>
+                );
+              },
+            },
+            {
               title: "操作",
               render: (_: unknown, row: any) => (
                 <Button

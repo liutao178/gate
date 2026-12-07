@@ -302,6 +302,39 @@ async def _reduce_stuck_emits_p0() -> None:
         assert len(stuck) == 1 and stuck[0]["level"] == "P0", emitted
 
 
+async def _reduce_books_partial_fill_and_resumes() -> None:
+    """IOC close fills only part of the cut: book the filled part, keep the rest PENDING, finish on the next tick."""
+    async with db_session() as s:
+        settings = SystemSetting(execution_mode="DRY_RUN")
+        s.add(settings)
+        pos = _pos(stop=Decimal("95"))
+        pos.quantity = Decimal("10")
+        s.add(pos)
+        await s.commit()
+        calls: list[Decimal] = []
+
+        async def close(_s: Any, **k: Any) -> dict[str, Any]:
+            calls.append(Decimal(str(k["quantity"])))
+            if len(calls) == 1:
+                return {"ok": False, "status": "PARTIAL", "error_code": "CLOSE_PARTIAL", "message": "partial",
+                        "filled_quantity": "2", "left_quantity": str(calls[0] - 2)}
+            return {"ok": True, "status": "FILLED", "filled_quantity": str(calls[-1]), "average_fill_price": "100"}
+
+        with capture_notifier(), patch.object(gate_client, "close_position", close):
+            r1 = await pa.reduce_open_positions(
+                s, settings, symbols=["BTC_USDT"], reduce_ratio=0.5, window_id="win-partial-001")
+            assert calls == [Decimal("5")], calls
+            assert pos.quantity == Decimal("8"), pos.quantity  # 10 - 2 actually filled, not 10 - 5
+            prog = await s.scalar(select(NiReduceProgress).where(NiReduceProgress.window_id == "win-partial-001"))
+            assert prog.status == "PENDING" and Decimal(str(prog.filled_qty)) == Decimal("2"), (prog.status, prog.filled_qty)
+            assert r1["errors"], r1
+            await pa.reduce_open_positions(
+                s, settings, symbols=["BTC_USDT"], reduce_ratio=0.5, window_id="win-partial-001")
+        assert calls == [Decimal("5"), Decimal("3")], calls  # resumes with the remaining 8 - 5 = 3
+        assert pos.quantity == Decimal("5"), pos.quantity
+        assert prog.status == "DONE", prog.status
+
+
 TESTS = [
     _takeover_arms_missing_stop_without_cancel,
     _takeover_keeps_existing_stop_silently,
@@ -313,6 +346,7 @@ TESTS = [
     _watchdog_ignores_boot_in_progress,
     _release_blocks_reentry_for_30s,
     _reduce_stuck_emits_p0,
+    _reduce_books_partial_fill_and_resumes,
 ]
 
 

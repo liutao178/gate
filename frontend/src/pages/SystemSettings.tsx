@@ -137,14 +137,81 @@ export default function SystemSettings() {
             </Form.Item>
             <Form.Item
               name="margin_auto_reduce"
-              label="保证金不足自动降仓"
+              label="强平风险自动处置"
               valuePropName="checked"
-              tooltip="保证金率低于 margin_ratio_reduce 时，自动市价减掉名义最大的仓位的一部分（默认关闭，仅 TESTNET/LIVE）"
+              tooltip="强平距离进入 CRITICAL 时自动减仓（全仓）/ 全平（逐仓），进入 FLATTEN 时全平。关闭时只发告警 LIQ_ACTION_PENDING，不下单。默认关闭，仅 TESTNET/LIVE"
             >
               <Switch />
             </Form.Item>
-            <Form.Item name="margin_reduce_ratio" label="自动降仓比例">
+            <Form.Item name="margin_reduce_ratio" label="单次减仓上限" tooltip="全仓单次最多减掉当前仓位的比例">
               <InputNumber style={{ width: 160 }} min={0.1} max={1} step={0.1} />
+            </Form.Item>
+          </Space>
+        </Card>
+
+        <Card title="强平距离防护（距强平价 = |标记价 − 强平价| / 标记价）" style={{ marginBottom: 12 }}>
+          <Typography.Paragraph type="secondary">
+            取所有仓位中最小的距离。需满足 关注 &gt; 预警 &gt; 临界 &gt; 全平，且减仓目标距离必须大于预警距离。
+            预警及以上禁止新开仓。仅 TESTNET/LIVE 生效；保证金率现在只做告警。
+          </Typography.Paragraph>
+          <Space wrap size="large">
+            <Form.Item name="liq_watch_distance_pct" label="关注 WATCH">
+              <InputNumber style={{ width: 140 }} min={0.01} max={0.9} step={0.01} />
+            </Form.Item>
+            <Form.Item name="liq_warn_distance_pct" label="预警 WARN（禁开仓）">
+              <InputNumber style={{ width: 160 }} min={0.01} max={0.9} step={0.01} />
+            </Form.Item>
+            <Form.Item name="liq_critical_distance_pct" label="临界 CRITICAL（减仓/全平）">
+              <InputNumber style={{ width: 180 }} min={0.005} max={0.9} step={0.005} />
+            </Form.Item>
+            <Form.Item
+              name="liq_flatten_distance_pct"
+              label="全平 FLATTEN"
+              tooltip="50x 全仓的最小可达距离约 1.5%，默认值需要行情大幅波动才会触发"
+            >
+              <InputNumber style={{ width: 140 }} min={0.001} max={0.9} step={0.005} />
+            </Form.Item>
+            <Form.Item
+              name="liq_target_distance_pct"
+              label="减仓目标距离"
+              tooltip="必须大于预警距离，否则减仓后仍处于预警区"
+            >
+              <InputNumber style={{ width: 140 }} min={0.01} max={0.9} step={0.01} />
+            </Form.Item>
+            <Form.Item
+              name="min_liq_distance_pct"
+              label="开仓最低强平距离"
+              tooltip="开仓前按杠杆估算（逐仓）的强平距离低于该值则拒单 LIQ_TOO_CLOSE；0 表示关闭开仓前的强平校验"
+            >
+              <InputNumber style={{ width: 160 }} min={0} max={0.9} step={0.01} />
+            </Form.Item>
+            <Form.Item
+              name="stop_to_liq_ratio_max"
+              label="止损/强平距离上限"
+              tooltip="止损距离超过 预估强平距离 × 该比例 则拒单 STOP_BEYOND_LIQ（止损应先于强平触发）"
+            >
+              <InputNumber style={{ width: 160 }} min={0.1} max={1} step={0.1} />
+            </Form.Item>
+            <Form.Item
+              name="liq_auto_lower_leverage"
+              label="自动降杠杆"
+              valuePropName="checked"
+              tooltip="开仓前强平距离校验不通过时，先把杠杆降到刚好满足的整数杠杆再下单（仓位数量按风险预算算，与杠杆无关，降杠杆只会占用更多保证金）；降到 1x 仍不满足才拒单"
+            >
+              <Switch />
+            </Form.Item>
+            <Form.Item
+              name="liq_maintenance_rate_assumed"
+              label="估算维持保证金率"
+              tooltip="开仓前估算用，取偏保守的值。Testnet BTC_USDT 实测约 0.475%，默认 0.5%"
+            >
+              <InputNumber style={{ width: 160 }} min={0.001} max={0.1} step={0.0005} />
+            </Form.Item>
+            <Form.Item name="liq_reduce_cooldown_sec" label="处置冷却秒数">
+              <InputNumber style={{ width: 140 }} min={5} max={3600} />
+            </Form.Item>
+            <Form.Item name="liq_monitor_interval_sec" label="监控周期秒数">
+              <InputNumber style={{ width: 140 }} min={1} max={60} />
             </Form.Item>
           </Space>
         </Card>

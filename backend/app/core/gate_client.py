@@ -22,6 +22,20 @@ from app.models import SystemSetting
 MIN_TRIGGER_EXPIRATION_S = 86400
 
 
+def parse_pos_margin_mode(p: dict[str, Any]) -> str:
+    """Isolated vs cross for one Gate position.
+
+    Prefer the explicit `pos_margin_mode` field. Fallback: leverage > 0 means isolated, 0 means cross
+    (Gate docs). Verified on testnet: an isolated position returns leverage="10" with
+    cross_leverage_limit="125", which the old heuristic misread as cross.
+    """
+    explicit = str(p.get("pos_margin_mode") or "").lower()
+    if explicit in ("isolated", "cross"):
+        return explicit
+    lev = str(p.get("leverage") or "0").strip()
+    return "isolated" if lev not in ("", "0", "0.0") else "cross"
+
+
 @dataclass(order=True)
 class WriteRequest:
     priority: int
@@ -365,7 +379,7 @@ class GateClient:
                     "quantity": str(abs(size)),
                     "entry_price": str(p.get("entry_price") or 0),
                     "position_mode": mode,
-                    "pos_margin_mode": "isolated" if p.get("leverage") and str(p.get("cross_leverage_limit") or "") == "0" else ("isolated" if p.get("margin_mode") == 1 else "cross"),
+                    "pos_margin_mode": parse_pos_margin_mode(p),
                     "leverage": str(p.get("leverage") or 1),
                     "raw": p,
                 }
@@ -568,7 +582,7 @@ class GateClient:
             return {"ok": True, "symbol": symbol, "leverage": str(leverage)}
         self._assert_not_mock_write(settings)
         try:
-            # Cross leverage endpoint
+            # Sending only `leverage` (no cross_leverage_limit) sets ISOLATED leverage on Gate.
             res = await self._request(
                 settings,
                 "POST",
@@ -948,8 +962,21 @@ class GateClient:
         )
         oid = str((res or {}).get("id") or "")
         self._open_orders[payload["client_order_id"]] = {"exchange_order_id": oid, "raw": res}
-        status = "FILLED" if (res or {}).get("status") == "finished" else "ACKNOWLEDGED"
-        filled = str((res or {}).get("size") or qty)
+        fill = self.parse_order_fill(res, qty)
+        status = "FILLED" if fill["finished"] else "ACKNOWLEDGED"
+        if fill["finished"] and fill["filled"] <= 0:
+            # IOC/cancelled with nothing executed: there is no position, so no protection to attach.
+            return {
+                "ok": False,
+                "status": "REJECTED",
+                "error_code": "NO_FILL",
+                "message": f"order finished without fill (finish_as={fill['finish_as'] or 'unknown'})",
+                "exchange_order_id": oid,
+                "filled_quantity": "0",
+                "raw": res,
+            }
+        # `size` is signed for shorts: report the unsigned executed quantity (partial IOC fills included).
+        filled = str(fill["filled"] if fill["finished"] else qty)
         avg = str((res or {}).get("fill_price") or (res or {}).get("price") or price or "0")
         # Attach protection orders after entry
         protection_ids = []
@@ -1059,14 +1086,63 @@ class GateClient:
             backoff_ms=int(payload.get("backoff_ms") or 200),
         )
         fill_price = str((res or {}).get("fill_price") or "0")
-        left = Decimal(str((res or {}).get("left") or 0))
-        return {
-            "ok": True,
-            "status": "FILLED" if (res or {}).get("status") == "finished" else "ACKNOWLEDGED",
+        fill = self.parse_order_fill(res, qty)
+        base = {
             "exchange_order_id": str((res or {}).get("id") or ""),
             "average_fill_price": fill_price if Decimal(fill_price) > 0 else None,
-            "filled_quantity": str(qty - abs(left)),
+            "filled_quantity": str(fill["filled"]),
+            "left_quantity": str(fill["left"]),
             "raw": res,
+        }
+        if fill["ioc_short_fill"]:
+            # Not enough liquidity: the exchange still holds a residual position. Report failure so the caller
+            # does NOT mark the local position closed (it goes to reconciliation / is retried) instead of
+            # silently leaving an untracked remainder.
+            return {
+                **base,
+                "ok": False,
+                "status": "PARTIAL",
+                "error_code": "CLOSE_PARTIAL",
+                "message": f"close partially filled: {fill['filled']} of {qty}, left {fill['left']}",
+            }
+        return {
+            **base,
+            "ok": True,
+            "status": "FILLED" if fill["finished"] else "ACKNOWLEDGED",
+        }
+
+    @staticmethod
+    def parse_order_fill(res: Optional[dict[str, Any]], requested: Decimal) -> dict[str, Any]:
+        """Normalise a Gate futures order response into fill facts.
+
+        Gate reports `size` SIGNED (negative = sell/short) and `left` = unfilled contracts (also signed).
+        A market IOC order always ends with `status=finished`, so `status` alone does not say whether it
+        filled in full: use `finish_as` and `left`.
+
+        Returns {filled (>=0), left (>=0), finish_as, finished, fully_filled, ioc_short_fill}.
+        `ioc_short_fill` is True only for an IOC order that ended with liquidity missing (finish_as == "ioc"
+        and left > 0); other finish reasons with left > 0 (e.g. reduce_only / position_closed on a reduce-only
+        order larger than the position) are NOT flagged so a legitimate "close everything that exists" keeps working.
+        """
+        res = res or {}
+        try:
+            size_abs = abs(Decimal(str(res.get("size")))) if res.get("size") not in (None, "") else requested
+        except Exception:  # noqa: BLE001
+            size_abs = requested
+        try:
+            left = abs(Decimal(str(res.get("left") or 0)))
+        except Exception:  # noqa: BLE001
+            left = Decimal("0")
+        left = min(left, size_abs)
+        finished = res.get("status") == "finished"
+        finish_as = str(res.get("finish_as") or "")
+        return {
+            "filled": size_abs - left,
+            "left": left,
+            "finish_as": finish_as,
+            "finished": finished,
+            "fully_filled": finished and left == 0,
+            "ioc_short_fill": finished and finish_as == "ioc" and left > 0,
         }
 
     @staticmethod

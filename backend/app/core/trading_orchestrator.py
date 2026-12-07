@@ -13,7 +13,8 @@ from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.openai_agent import openai_agent
 from app.core.pnl import evaluate_margin, update_equity_peak
-from app.core.position_closer import close_position_market, reduce_for_margin
+from app.core import liq_guard
+from app.core.position_closer import close_position_market
 from app.core.reconciler import reconciler
 from app.core.risk_guard import risk_guard
 from app.core.shared_bus import HardStop, MarketEvent, bus
@@ -37,6 +38,7 @@ class TradingOrchestrator:
         self._task: Optional[asyncio.Task] = None
         self._reconcile_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
+        self._liq_task: Optional[asyncio.Task] = None
         self._running = False
         self._ai_last_by_symbol: dict[str, float] = {}
         self._ai_inflight = 0
@@ -49,10 +51,11 @@ class TradingOrchestrator:
         self._task = asyncio.create_task(self._loop(), name="trading_orchestrator")
         self._reconcile_task = asyncio.create_task(self._reconcile_loop(), name="reconcile")
         self._heartbeat_task = asyncio.create_task(self._watchdog_heartbeat(), name="watchdog_hb")
+        self._liq_task = asyncio.create_task(self._liq_loop(), name="liq_guard")
 
     async def stop(self) -> None:
         self._running = False
-        for t in (self._task, self._reconcile_task, self._heartbeat_task):
+        for t in (self._task, self._reconcile_task, self._heartbeat_task, self._liq_task):
             if t:
                 t.cancel()
                 try:
@@ -108,6 +111,55 @@ class TradingOrchestrator:
                         )
                     )
                     await session.commit()
+
+    async def _liq_loop(self) -> None:
+        """Liquidation-distance monitor (docs §23.4): separate from the 30-300s reconcile cycle."""
+        while self._running:
+            interval = await self._liq_tick()
+            await asyncio.sleep(interval)
+
+    LIQ_FAIL_ALERT_AFTER = 3  # consecutive failed passes before the monitor is declared blind
+
+    async def _liq_tick(self) -> int:
+        """One monitor pass. Returns the sleep interval. Never raises (except cancellation).
+
+        A monitor that keeps failing is a monitor that cannot see liquidation risk: after
+        LIQ_FAIL_ALERT_AFTER consecutive failures raise a P0 `MARGIN_MONITOR_ERROR` and fail safe by blocking new
+        opens (liq level WARN, `LIQ_LIMIT`); the first good pass clears both.
+        """
+        import logging
+
+        interval = 5
+        try:
+            async with SessionLocal() as session:
+                settings = await get_system_settings(session)
+                interval = max(1, min(60, int(getattr(settings, "liq_monitor_interval_sec", None) or 5)))
+                if (
+                    settings.execution_mode != "DRY_RUN"
+                    and not settings.mock_market
+                    and gate_client.status == "VERIFIED"
+                ):
+                    await liq_guard.evaluate(session, settings)
+                    await session.commit()
+                else:
+                    bus.liq_level, bus.liq_min_room, bus.liq_positions = "NORMAL", None, {}
+            self._liq_fail = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the monitor must never die
+            logging.getLogger(__name__).exception("liq guard pass failed")
+            self._liq_fail = getattr(self, "_liq_fail", 0) + 1
+            if self._liq_fail >= self.LIQ_FAIL_ALERT_AFTER:
+                bus.liq_level, bus.liq_min_room = "WARN", None
+                await notifier.emit(
+                    event_key="MARGIN_MONITOR_ERROR",
+                    level="P0",
+                    title="强平监控连续失败",
+                    message=f"强平距离监控连续 {self._liq_fail} 次失败（{type(exc).__name__}: {exc}），"
+                    "当前无法确认强平风险，已禁止新开仓，请人工检查持仓",
+                    dedupe_key="liq-monitor-error",
+                )
+        return interval
 
     async def _reconcile_loop(self) -> None:
         while self._running:
@@ -185,13 +237,8 @@ class TradingOrchestrator:
                                     ),
                                     dedupe_key=f"margin:{state}",
                                 )
-                            if state == "REDUCE":
-                                try:
-                                    await reduce_for_margin(session, settings)
-                                except Exception:  # noqa: BLE001
-                                    import logging
-
-                                    logging.getLogger(__name__).exception("margin auto-reduce failed")
+                            # The account margin ratio only alerts / blocks opens. Reduce / flatten decisions are
+                            # driven by the per-position liquidation distance in `_liq_loop` (docs §23.3.2).
                         except Exception:
                             pass
                     await session.commit()
@@ -704,7 +751,11 @@ class TradingOrchestrator:
                 return
 
             # set leverage then place
-            lev = await gate_client.set_leverage(settings, st.symbol, Decimal(st.target_leverage))
+            # RiskGuard may have lowered the leverage so the liquidation price stays beyond the stop (docs §23.5)
+            eff_leverage = risk.leverage or Decimal(st.target_leverage)
+            if risk.leverage is not None and risk.leverage != Decimal(st.target_leverage):
+                stage["leverage_lowered"] = {"from": str(st.target_leverage), "to": str(eff_leverage)}
+            lev = await gate_client.set_leverage(settings, st.symbol, eff_leverage)
             if not lev.get("ok"):
                 session.add(
                     AuditLog(
@@ -832,7 +883,7 @@ class TradingOrchestrator:
                     "contract_multiplier": str(meta.get("contract_multiplier", "1")),
                     "stop_price_type": st.stop_trigger_price_type,
                     "tp_price_type": st.take_profit_trigger_price_type,
-                    "leverage": str(st.target_leverage),
+                    "leverage": str(eff_leverage),
                 }
                 if intent:
                     intent.status = "ACKED"
@@ -872,8 +923,9 @@ class TradingOrchestrator:
                         stop_loss_price=stop_loss,
                         take_profit_price=take_profit,
                         position_mode=str(meta.get("position_mode", "single")),
-                        pos_margin_mode=str(meta.get("pos_margin_mode", "cross")),
-                        leverage=Decimal(st.target_leverage),
+                        # orders are opened with `set_leverage` (leverage only) => ISOLATED on Gate
+                        pos_margin_mode="isolated",
+                        leverage=eff_leverage,
                         execution_mode=settings.execution_mode,
                         status="OPEN",
                         stop_trigger_price_type=st.stop_trigger_price_type,

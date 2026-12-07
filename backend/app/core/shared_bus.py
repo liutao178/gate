@@ -65,6 +65,12 @@ class SharedStateBus:
         # OK | WARN | REDUCE | LOW_AVAILABLE  (set by Reconciler from exchange account; RiskGuard blocks opens on REDUCE/LOW_AVAILABLE)
         self.margin_state: str = "OK"
         self.margin_ratio: Optional[float] = None
+        # Liquidation-distance guard (core/liq_guard.py): NORMAL|WATCH|WARN|CRITICAL|FLATTEN;
+        # RiskGuard blocks new opens from WARN upward. liq_min_room = smallest |mark-liq|/mark (None = far/unknown).
+        self.liq_level: str = "NORMAL"
+        self.liq_min_room: Optional[float] = None
+        # latest per-position view from liq_guard: {"SYMBOL:SIDE": {"liq_price", "mark", "room", "mode", "level"}}
+        self.liq_positions: dict[str, dict] = {}
         self.time_offset_ms: float = 0.0
         self.rate_limit_hits_minute: int = 0
         self.close_intent_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)

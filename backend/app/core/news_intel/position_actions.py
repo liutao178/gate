@@ -231,13 +231,26 @@ async def reduce_open_positions(
                 errors.append(f"{pos.symbol}:{exc}")
                 continue
 
-            if result.get("ok"):
-                intent.status = "FILLED"
-                order.status = "FILLED"
-                order.filled_quantity = cut
+            # Book what the exchange actually filled (docs §23.14.3 E5): an IOC close can fill only part of `cut`
+            # (status PARTIAL / ok=False). Missing `filled_quantity` (DRY_RUN) means the whole request.
+            done = cut
+            raw_fill = result.get("filled_quantity")
+            if raw_fill not in (None, ""):
+                try:
+                    done = max(Decimal("0"), min(cut, Decimal(str(raw_fill))))
+                except Exception:  # noqa: BLE001
+                    done = cut if result.get("ok") else Decimal("0")
+            partial = (not result.get("ok")) and result.get("status") == "PARTIAL" and done > 0
+            if (result.get("ok") or partial) and done > 0:
+                intent.status = "FILLED" if done >= cut else "PARTIAL"
+                order.status = "FILLED" if done >= cut else "PARTIALLY_FILLED"
+                order.filled_quantity = done
                 order.finished_at = datetime.utcnow()
-                progress.filled_qty = Decimal(str(progress.filled_qty or 0)) + cut
+                progress.filled_qty = Decimal(str(progress.filled_qty or 0)) + done
                 progress.retry_count = attempt
+                if partial:
+                    errors.append(f"{pos.symbol}:{result.get('message') or 'CLOSE_PARTIAL'}")
+                cut = done
                 remain = qty - cut
                 fp = result.get("average_fill_price")
                 mk = bus.latest_marks.get(pos.symbol) or bus.latest_prices.get(pos.symbol)

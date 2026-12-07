@@ -75,6 +75,21 @@ def settings_to_out(row) -> SettingsOut:
         auto_flatten_on_drift=bool(getattr(row, "auto_flatten_on_drift", False)),
         margin_auto_reduce=bool(getattr(row, "margin_auto_reduce", False)),
         margin_reduce_ratio=row.margin_reduce_ratio or Decimal("0.5"),
+        liq_watch_distance_pct=getattr(row, "liq_watch_distance_pct", None) or Decimal("0.10"),
+        liq_warn_distance_pct=getattr(row, "liq_warn_distance_pct", None) or Decimal("0.05"),
+        liq_critical_distance_pct=getattr(row, "liq_critical_distance_pct", None) or Decimal("0.03"),
+        liq_flatten_distance_pct=getattr(row, "liq_flatten_distance_pct", None) or Decimal("0.015"),
+        liq_target_distance_pct=getattr(row, "liq_target_distance_pct", None) or Decimal("0.06"),
+        liq_reduce_cooldown_sec=getattr(row, "liq_reduce_cooldown_sec", None) or 30,
+        liq_monitor_interval_sec=getattr(row, "liq_monitor_interval_sec", None) or 5,
+        min_liq_distance_pct=(
+            Decimal("0.08")
+            if getattr(row, "min_liq_distance_pct", None) is None
+            else row.min_liq_distance_pct
+        ),
+        stop_to_liq_ratio_max=getattr(row, "stop_to_liq_ratio_max", None) or Decimal("0.5"),
+        liq_maintenance_rate_assumed=getattr(row, "liq_maintenance_rate_assumed", None) or Decimal("0.005"),
+        liq_auto_lower_leverage=bool(getattr(row, "liq_auto_lower_leverage", True)),
         alert_webhook_url=getattr(row, "alert_webhook_url", None),
         alert_silence_seconds=getattr(row, "alert_silence_seconds", None) or 300,
         max_open_orders=row.max_open_orders,
@@ -140,6 +155,33 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
     if "gate_cancel_min_interval_ms" in data:
         if data["gate_cancel_min_interval_ms"] < int(1000 / GATE_CANCEL_MAX_RPS):
             raise HTTPException(status_code=400, detail="cancel interval exceeds Gate 200 r/s ceiling")
+
+    if any(k.startswith("liq_") and k.endswith("_distance_pct") for k in data):
+        d = {
+            k: Decimal(str(data.get(k, getattr(row, k, None) or default)))
+            for k, default in (
+                ("liq_watch_distance_pct", "0.10"),
+                ("liq_warn_distance_pct", "0.05"),
+                ("liq_critical_distance_pct", "0.03"),
+                ("liq_flatten_distance_pct", "0.015"),
+                ("liq_target_distance_pct", "0.06"),
+            )
+        }
+        if not (
+            d["liq_watch_distance_pct"]
+            > d["liq_warn_distance_pct"]
+            > d["liq_critical_distance_pct"]
+            > d["liq_flatten_distance_pct"]
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="liq distances must satisfy watch > warn > critical > flatten",
+            )
+        if d["liq_target_distance_pct"] <= d["liq_warn_distance_pct"]:
+            raise HTTPException(
+                status_code=400,
+                detail="liq_target_distance_pct must be greater than liq_warn_distance_pct",
+            )
 
     next_mode = data.get("execution_mode", row.execution_mode)
     next_mock = data.get("mock_market", row.mock_market)

@@ -119,6 +119,12 @@ function Shell() {
             <Tag>
               私有WS: {overview?.channels?.private_ws_status || ready?.channels?.private_ws_status || "-"}
             </Tag>
+            {overview?.liq_level && overview.liq_level !== "NORMAL" && (
+              <Tag color={overview.liq_level === "WATCH" ? "gold" : overview.liq_level === "WARN" ? "orange" : "red"}>
+                距强平 {overview.liq_level}
+                {overview.liq_min_room_pct != null ? ` ${Number(overview.liq_min_room_pct).toFixed(2)}%` : ""}
+              </Tag>
+            )}
             {overview?.ai_budget?.circuit_open && <Tag color="orange">AI 熔断</Tag>}
             {overview?.ai_budget?.exhausted && <Tag color="red">AI 预算耗尽，新开仓已暂停</Tag>}
             <Tag color={newsColor}>

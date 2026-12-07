@@ -23,6 +23,7 @@ class RiskDecision:
     reason: str
     quantity: Decimal = Decimal("0")
     details: dict[str, Any] | None = None
+    leverage: Decimal | None = None  # set when RiskGuard lowered the requested leverage (docs §23.5)
 
 
 class RiskGuard:
@@ -312,6 +313,54 @@ class RiskGuard:
                 details={"margin_state": bus.margin_state, "margin_ratio": bus.margin_ratio},
             )
 
+        # 8f) Liquidation distance (docs §23.3): WARN or worse => no new opens (set by liq_guard from exchange liq_price)
+        if settings.execution_mode != "DRY_RUN" and bus.liq_level in {"WARN", "CRITICAL", "FLATTEN"}:
+            return RiskDecision(
+                False,
+                "LIQ_LIMIT",
+                details={"liq_level": bus.liq_level, "liq_min_room": bus.liq_min_room},
+            )
+
+        # 8g) Projected liquidation distance of the NEW position (docs §23.5 rules 19/20).
+        # Orders are opened ISOLATED at the leverage (gate_client.set_leverage sends only `leverage`),
+        # so the closed form liq = E*(1 -/+ 1/L)/(1 -/+ r) applies and does not depend on the quantity.
+        from app.core.liq_guard import max_leverage_for_room, projected_room  # local: liq_guard imports position_closer
+
+        eff_leverage: Decimal | None = None
+        min_liq_raw = getattr(settings, "min_liq_distance_pct", None)
+        min_liq = Decimal(str(min_liq_raw if min_liq_raw is not None else "0.08"))
+        if min_liq > 0:
+            r_assumed = Decimal(str(getattr(settings, "liq_maintenance_rate_assumed", None) or "0.005"))
+            ratio_max = Decimal(str(getattr(settings, "stop_to_liq_ratio_max", None) or "0.5"))
+            lev0 = Decimal(str(target_leverage))
+            room_proj = projected_room(side, px, lev0, r_assumed)
+            if room_proj is None:
+                return RiskDecision(False, "LIQ_PRICE_UNKNOWN", details={"leverage": str(lev0)})
+            need = max(min_liq, stop_distance_pct / ratio_max)
+            if room_proj < need:
+                too_close = room_proj < min_liq
+                details = {
+                    "projected_room": str(room_proj.quantize(Decimal("0.0001"))),
+                    "min_liq_distance_pct": str(min_liq),
+                    "stop_distance_pct": str(stop_distance_pct.quantize(Decimal("0.0001"))),
+                    "stop_to_liq_ratio_max": str(ratio_max),
+                    "leverage": str(lev0),
+                }
+                lowered: Decimal | None = None
+                if bool(getattr(settings, "liq_auto_lower_leverage", True)):
+                    # Quantity is sized from the risk budget, not from leverage, so a lower leverage only raises the
+                    # margin per position: strictly safer. Round DOWN to a whole leverage.
+                    cap = max_leverage_for_room(side, need, r_assumed)
+                    if cap is not None and cap >= 1:
+                        cand = Decimal(int(min(cap, lev0)))
+                        check = projected_room(side, px, cand, r_assumed) if cand >= 1 else None
+                        if check is not None and check >= need and cand < lev0:
+                            lowered = cand
+                if lowered is None:
+                    return RiskDecision(
+                        False, "LIQ_TOO_CLOSE" if too_close else "STOP_BEYOND_LIQ", details=details
+                    )
+                eff_leverage = lowered
         # 9) AI budget / circuit
         if bus.ai_circuit_open:
             return RiskDecision(False, "AI_BUDGET_EXHAUSTED")
@@ -381,7 +430,13 @@ class RiskGuard:
             True,
             "OK",
             quantity=qty,
-            details={"notional": str(notional), "risk_budget": str(risk_budget)},
+            details={
+                "notional": str(notional),
+                "risk_budget": str(risk_budget),
+                **({"leverage_lowered_to": str(eff_leverage), "leverage_requested": str(target_leverage)}
+                   if eff_leverage is not None else {}),
+            },
+            leverage=eff_leverage,
         )
 
 

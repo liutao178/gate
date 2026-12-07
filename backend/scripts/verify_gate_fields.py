@@ -28,7 +28,9 @@ from app.models import SystemSetting
 CHECKS: list[tuple[str, str, dict[str, Any], list[str], str]] = [
     ("accounts", "/futures/usdt/accounts", {}, ["total", "available", "unrealised_pnl", "maintenance_margin", "position_margin"],
      "equity / drawdown / margin state (gate_client.get_account)"),
-    ("positions", "/futures/usdt/positions", {}, ["contract", "size", "entry_price", "leverage", "mode"],
+    ("positions", "/futures/usdt/positions", {}, ["contract", "size", "entry_price", "leverage", "mode",
+                                                   "liq_price", "maintenance_rate", "mark_price", "margin",
+                                                   "maintenance_margin", "pos_margin_mode"],
      "reconcile (gate_client.get_positions)"),
     ("position_close", "/futures/usdt/position_close", {"limit": 5}, ["time", "side", "pnl", "text", "long_price", "short_price"],
      "exchange-side SL/TP/liquidation detection (Reconciler._resolve_exchange_close)"),

@@ -74,6 +74,7 @@ async def env(**setting_kw: Any):
     bus.latest_marks.clear()
     bus.latest_prices.clear()
     bus.margin_state = "OK"
+    bus.liq_level, bus.liq_min_room = "NORMAL", None
     bus.reconcile_ok = True
     bus.open_blocked_stale_market = False
     bus.ai_circuit_open = False
@@ -321,6 +322,265 @@ async def _margin_state_blocks_opens() -> None:
         assert (await _evaluate(s, settings, "t-m2")).approved
 
 
+async def _liq_level_blocks_opens() -> None:
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        for level in ("WARN", "CRITICAL", "FLATTEN"):
+            bus.liq_level = level
+            res = await _evaluate(s, settings, f"t-lq-{level}")
+            assert not res.approved and res.reason == "LIQ_LIMIT", (level, res)
+        for level in ("NORMAL", "WATCH"):
+            bus.liq_level = level
+            assert (await _evaluate(s, settings, f"t-lq-{level}")).approved
+        bus.liq_level = "NORMAL"
+
+
+async def _open_checks_projected_liq_distance() -> None:
+    # entry 100, stop 2% (default settings: min_liq 8%, stop/liq ratio 0.5, assumed r 0.5%)
+    async with env(max_leverage=Decimal("50"), liq_auto_lower_leverage=False) as (s, settings, _):
+        # 5x long: liq = 100*0.8/0.995 = 80.40 -> room 19.6% -> fine
+        assert (await _evaluate(s, settings, "t-ol-1", target_leverage=Decimal("5"))).approved
+        # 20x long: room ~4.5% < 8% -> too close
+        res = await _evaluate(s, settings, "t-ol-2", target_leverage=Decimal("20"))
+        assert not res.approved and res.reason == "LIQ_TOO_CLOSE", res
+        assert Decimal(res.details["projected_room"]) < Decimal("0.08")
+        # short side is checked with its own formula
+        res = await _evaluate(s, settings, "t-ol-3", side="SHORT", stop_loss=Decimal("102"),
+                              target_leverage=Decimal("20"))
+        assert not res.approved and res.reason == "LIQ_TOO_CLOSE", res
+        assert (await _evaluate(s, settings, "t-ol-4", side="SHORT", stop_loss=Decimal("102"),
+                                target_leverage=Decimal("5"))).approved
+        # 10x: room 9.55% passes rule 19; a 5% stop is beyond 0.5 * room -> rule 20
+        res = await _evaluate(s, settings, "t-ol-5", target_leverage=Decimal("10"), stop_loss=Decimal("95"))
+        assert not res.approved and res.reason == "STOP_BEYOND_LIQ", res
+        assert (await _evaluate(s, settings, "t-ol-6", target_leverage=Decimal("10"),
+                                stop_loss=Decimal("96"))).approved
+        # 1x long cannot be liquidated
+        assert (await _evaluate(s, settings, "t-ol-7", target_leverage=Decimal("1"))).approved
+        # auto-lower leverage (default on): 20x long, 2% stop -> need 8% -> cap 11.8x -> 11x
+        settings.liq_auto_lower_leverage = True
+        res = await _evaluate(s, settings, "t-ol-9", target_leverage=Decimal("20"))
+        assert res.approved and res.leverage == Decimal("11"), res
+        assert res.details["leverage_lowered_to"] == "11" and res.details["leverage_requested"] == "20"
+        # 10x with a 5% stop: need = 0.05 / 0.5 = 10% -> cap 9.57x -> 9x ; and the lowered room really meets `need`
+        res = await _evaluate(s, settings, "t-ol-10", target_leverage=Decimal("10"), stop_loss=Decimal("95"))
+        assert res.approved and res.leverage == Decimal("9"), res
+        # short side
+        res = await _evaluate(s, settings, "t-ol-11", side="SHORT", stop_loss=Decimal("102"),
+                              target_leverage=Decimal("20"))
+        assert res.approved and res.leverage == Decimal("11"), res
+        # nothing to lower: an acceptable request keeps its leverage (leverage stays None)
+        res = await _evaluate(s, settings, "t-ol-12", target_leverage=Decimal("5"))
+        assert res.approved and res.leverage is None, res
+        # min_liq_distance_pct = 0 switches both rules off
+        settings.min_liq_distance_pct = Decimal("0")
+        assert (await _evaluate(s, settings, "t-ol-8", target_leverage=Decimal("20"))).approved
+
+
+async def _liq_monitor_failure_is_loud_and_fails_safe() -> None:
+    from app.core import liq_guard, trading_orchestrator as orch
+
+    boom_calls = {"n": 0}
+
+    async def boom(_s: Any, _settings: Any, acct: Any = None) -> dict:
+        boom_calls["n"] += 1
+        raise RuntimeError("gate 500")
+
+    async def fine(_s: Any, _settings: Any, acct: Any = None) -> dict:
+        bus.liq_level, bus.liq_min_room = "NORMAL", None
+        return {"level": "NORMAL", "min_room": None, "action": None}
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        o = orch.TradingOrchestrator()
+        with patch.object(orch, "SessionLocal", Session), patch.object(gate_client, "status", "VERIFIED"), \
+                capture_notifier() as emitted:
+            with patch.object(liq_guard, "evaluate", boom):
+                for _ in range(2):
+                    await o._liq_tick()
+                assert not [e for e in emitted if e["event_key"] == "MARGIN_MONITOR_ERROR"]  # 2 < 3 failures
+                assert bus.liq_level == "NORMAL"
+                await o._liq_tick()
+            alerts = [e for e in emitted if e["event_key"] == "MARGIN_MONITOR_ERROR"]
+            assert len(alerts) == 1 and alerts[0]["level"] == "P0", emitted
+            assert bus.liq_level == "WARN"  # blind monitor => no new opens
+            res = await _evaluate(s, settings, "t-mon-1")
+            assert not res.approved and res.reason == "LIQ_LIMIT", res
+            with patch.object(liq_guard, "evaluate", fine):
+                await o._liq_tick()
+            assert o._liq_fail == 0 and bus.liq_level == "NORMAL"
+    bus.liq_level, bus.liq_min_room = "NORMAL", None
+
+
+async def _liq_settings_validate_ordering() -> None:
+    from fastapi import HTTPException
+
+    from app.api.settings import put_settings
+    from app.schemas import SettingsUpdate
+
+    async with env() as (s, settings, _Session):
+        async def put(**kw: Any) -> str | None:
+            try:
+                await put_settings(SettingsUpdate(**kw), s)
+            except HTTPException as exc:
+                return str(exc.detail)
+            return None
+
+        assert await put(liq_warn_distance_pct=Decimal("0.2")) is not None  # warn > watch
+        assert await put(liq_flatten_distance_pct=Decimal("0.04")) is not None  # flatten > critical
+        assert await put(liq_target_distance_pct=Decimal("0.05")) is not None  # target == warn
+        assert await put(liq_target_distance_pct=Decimal("0.07")) is None
+        await s.refresh(settings)
+        assert settings.liq_target_distance_pct == Decimal("0.07")
+        assert await put(
+            liq_watch_distance_pct=Decimal("0.12"), liq_warn_distance_pct=Decimal("0.06")
+        ) is None
+
+
+def _liq_rows(mark: str, liq: str | None, *, contracts: str = "5150") -> list[dict[str, Any]]:
+    """One cross BTC long as returned by gate_client.get_positions (numbers from the 2026-12-07 Testnet run)."""
+    raw: dict[str, Any] = {
+        "mark_price": mark, "maintenance_margin": "117.099052", "unrealised_pnl": "-5.65344",
+    }
+    if liq is not None:
+        raw["liq_price"] = liq
+    return [{"symbol": "BTC_USDT", "side": "LONG", "quantity": contracts, "entry_price": "47879.777553398058",
+             "pos_margin_mode": "cross", "raw": raw}]
+
+
+async def _liq_guard_levels_and_actions() -> None:
+    from app.core import liq_guard
+
+    closes: list[dict] = []
+    state: dict[str, Any] = {"rows": []}
+
+    async def get_positions(_s: Any) -> list[dict[str, Any]]:
+        return state["rows"]
+
+    async def get_account(_s: Any) -> dict[str, Decimal]:
+        return {"total": Decimal("841.086119720101"), "equity": Decimal("835.4326")}
+
+    async def meta(symbol: str, settings: Any = None) -> dict[str, Any]:
+        return {"contract_multiplier": "0.0001", "qty_step": "1", "min_qty": "1"}
+
+    async def fake_close(_s: Any, **kw: Any) -> dict[str, Any]:
+        closes.append(kw)
+        return {"ok": True, "status": "FILLED", "exchange_order_id": "lq1", "average_fill_price": "47800"}
+
+    async def cancel(_s: Any, oid: str) -> dict[str, Any]:
+        return {"ok": True}
+
+    def patches():
+        return (
+            patch.object(gate_client, "get_positions", get_positions),
+            patch.object(gate_client, "get_account", get_account),
+            patch.object(gate_client, "get_market_meta", meta),
+            patch.object(gate_client, "close_position", fake_close),
+            patch.object(gate_client, "cancel_price_order", cancel),
+        )
+
+    async def run(settings: Any, s: Any, *, reset_cooldown: bool = True) -> dict[str, Any]:
+        if reset_cooldown:
+            liq_guard._last_action_ts = 0.0
+        p1, p2, p3, p4, p5 = patches()
+        with p1, p2, p3, p4, p5:
+            return await liq_guard.evaluate(s, settings)
+
+    # --- DRY_RUN never touches the exchange ---
+    async with env() as (s, settings, _):
+        assert (await liq_guard.evaluate(s, settings))["level"] == "NORMAL" and bus.liq_level == "NORMAL"
+
+    # --- liq_price == 0 is FAR (not unknown); missing liq_price is UNKNOWN => WARN + alert, never an action ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True) as (s, settings, _):
+        state["rows"] = _liq_rows("47868.8", "0")
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+        assert res["level"] == "NORMAL" and res["min_room"] is None and not emitted
+        state["rows"] = _liq_rows("47868.8", None)
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+        assert res["level"] == "WARN" and res["action"] is None and not closes
+        assert [e for e in emitted if e["event_key"] == "LIQ_PRICE_UNKNOWN"]
+
+    # --- WATCH / WARN levels: no action, WARN blocks opens ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True) as (s, settings, _):
+        state["rows"] = _liq_rows("47868.8", str(Decimal("47868.8") * Decimal("0.92")))  # room 8%
+        assert (await run(settings, s))["level"] == "WATCH" and bus.liq_level == "WATCH"
+        state["rows"] = _liq_rows("47868.8", str(Decimal("47868.8") * Decimal("0.955")))  # room 4.5%
+        res = await run(settings, s)
+        assert res["level"] == "WARN" and res["action"] is None and not closes and bus.liq_level == "WARN"
+
+    # --- CRITICAL, auto-reduce OFF: alert with a plan, no order ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=False,
+                   liq_target_distance_pct=Decimal("0.05")) as (s, settings, _):
+        s.add(_long(quantity=Decimal("5150"), symbol="BTC_USDT", contract_multiplier=Decimal("0.0001")))
+        await s.commit()
+        state["rows"] = _liq_rows("47868.8", "46467.33")  # room 2.928%
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+        assert res["level"] == "CRITICAL" and res["action"] is None and not closes
+        pend = [e for e in emitted if e["event_key"] == "LIQ_ACTION_PENDING"]
+        assert pend and pend[0]["payload"]["cut"] == "1949" and pend[0]["payload"]["full"] is False
+
+    # --- CRITICAL, auto-reduce ON: cross position cut to Q_max(5%) = 3201 contracts (Testnet: reduce 1949) ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True,
+                   liq_target_distance_pct=Decimal("0.05")) as (s, settings, _):
+        pos = _long(quantity=Decimal("5150"), symbol="BTC_USDT", contract_multiplier=Decimal("0.0001"))
+        s.add(pos)
+        await s.commit()
+        state["rows"] = _liq_rows("47868.8", "46467.33")
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+            again = await run(settings, s, reset_cooldown=False)  # inside the cooldown
+        assert res["action"] == "LIQ_CRITICAL" and res["ok"], res
+        snap = bus.liq_positions["BTC_USDT:LONG"]
+        assert snap["level"] == "CRITICAL" and snap["mode"] == "cross" and 2.8 < snap["room_pct"] < 3.0, snap
+        assert closes[-1]["quantity"] == Decimal("1949") and closes[-1]["symbol"] == "BTC_USDT"
+        assert pos.quantity == Decimal("3201") and pos.status == "OPEN"
+        assert again["action"] == "COOLDOWN"
+        assert [e for e in emitted if e["event_key"] == "MARGIN_AUTO_REDUCE" and e["level"] == "P0"]
+
+    # --- FLATTEN: full close ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True) as (s, settings, _):
+        pos = _long(quantity=Decimal("5150"), symbol="BTC_USDT", contract_multiplier=Decimal("0.0001"))
+        s.add(pos)
+        await s.commit()
+        state["rows"] = _liq_rows("47868.8", str(Decimal("47868.8") * Decimal("0.99")))  # room 1%
+        n = len(closes)
+        res = await run(settings, s)
+        assert res["level"] == "FLATTEN" and res["action"] == "LIQ_FLATTEN" and res["ok"], res
+        assert closes[n]["quantity"] == Decimal("5150") and pos.status == "CLOSED"
+
+    # --- no local OPEN position: alert, no order ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True) as (s, settings, _):
+        state["rows"] = _liq_rows("47868.8", "46467.33")
+        n = len(closes)
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+        # nothing on the books but the exchange position is in danger: cut it directly on the exchange
+        assert res["action"] == "EXCHANGE_DIRECT" and res["ok"] and len(closes) == n + 1, res
+        assert closes[n]["quantity"] == Decimal(res["plan"]["cut"]) and closes[n]["symbol"] == "BTC_USDT"
+        assert closes[n]["client_order_id"].startswith("t-lqx-")
+        direct = [e for e in emitted if e["event_key"] == "MARGIN_AUTO_REDUCE"]
+        assert direct and "直接在交易所" in direct[0]["title"], emitted
+
+    # --- local record smaller than the exchange position: alert the drift, never over-book the reduce ---
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True,
+                   liq_target_distance_pct=Decimal("0.05")) as (s, settings, _):
+        pos = _long(quantity=Decimal("1500"), symbol="BTC_USDT", contract_multiplier=Decimal("0.0001"))
+        s.add(pos)
+        await s.commit()
+        state["rows"] = _liq_rows("47868.8", "46467.33")  # exchange holds 5150, plan cut 1949 > local 1500
+        n = len(closes)
+        with capture_notifier() as emitted:
+            res = await run(settings, s)
+        assert [e for e in emitted if e["event_key"] == "LIQ_LOCAL_DRIFT"], emitted
+        assert res["action"] == "LIQ_FLATTEN" and res["plan"]["full"] is True, res
+        assert closes[n]["quantity"] == Decimal("1500") and pos.status == "CLOSED"
+        # the 1949 - 1500 = 449 contracts the local record does not cover are cut on the exchange directly
+        assert len(closes) == n + 2 and closes[n + 1]["quantity"] == Decimal("449"), closes[n:]
+        assert res["ok"]
+    bus.liq_level, bus.liq_min_room = "NORMAL", None
+
+
 async def _funding_cost_budget_and_stale_data() -> None:
     now = time.time()
     async with env(max_expected_funding_cost_pct_of_risk_budget=Decimal("0.01")) as (s, settings, _):
@@ -490,6 +750,27 @@ REMOTE_LONG = {
     "symbol": "BTC_USDT", "side": "LONG", "quantity": "3", "entry_price": "100", "leverage": "2",
     "position_mode": "single", "pos_margin_mode": "cross",
 }
+
+
+async def _reconciler_syncs_quantity_after_direct_liq_reduce() -> None:
+    """liq_guard cut the exchange position directly (docs §23.14.2 F): the reconciler must just sync the quantity,
+    keep the position OPEN and not pause the strategy."""
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        s.add(_long(st.id, quantity=Decimal("10"), protection_order_id="p-sl"))
+        await s.commit()
+        sid = st.id
+        remote = {**REMOTE_LONG, "quantity": "6"}
+        with capture_notifier() as emitted, _patch_exchange(positions=[remote], price_orders={"p-sl": {"status": "open"}}):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert any(a["action"] == "QTY_SYNC" and a["qty"] == "6" for a in result["actions"]), result
+        assert not any(e["event_key"] in {"RECONCILE_DRIFT", "ORPHAN_POSITION"} for e in emitted), emitted
+        async with Session() as chk:
+            p = await chk.scalar(select(Position))
+            assert p.status == "OPEN" and p.quantity == Decimal("6"), (p.status, p.quantity)
+            assert (await chk.get(Strategy, sid)).status != "PAUSED"
 
 
 async def _reconciler_adopts_late_filled_entry() -> None:
@@ -804,57 +1085,61 @@ async def _slippage_monitor_alerts_but_never_blocks() -> None:
         assert [e for e in emitted if e["event_key"] == "SLIPPAGE_EXCEEDED"]
 
 
-async def _margin_auto_reduce() -> None:
-    from app.core import position_closer as pc
+async def _reduce_position_books_actual_fill() -> None:
+    """reduce_position_market books what the exchange executed (E5), not what was requested."""
+    from app.core.position_closer import reduce_position_market
 
-    closed: list[dict] = []
+    calls: list[dict] = []
+    reply: dict[str, Any] = {}
 
     async def fake_close(_s: Any, **kw: Any) -> dict[str, Any]:
-        closed.append(kw)
-        return {"ok": True, "status": "FILLED", "exchange_order_id": "m1"}
+        calls.append(kw)
+        return dict(reply)
 
     async def cancel(_s: Any, oid: str) -> dict[str, Any]:
         return {"ok": True}
 
-    async def meta(symbol: str, settings: Any = None) -> dict[str, Any]:
-        return {"contract_multiplier": "1", "qty_step": "1", "min_qty": "1"}
-
-    # disabled by default
     async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
-        s.add(_long(quantity=Decimal("10")))
+        pos = _long(quantity=Decimal("10"), symbol="BTC_USDT")
+        s.add(pos)
         await s.commit()
-        pc._last_margin_reduce_ts = 0.0
-        assert await pc.reduce_for_margin(s, settings) is None
-
-    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=True,
-                   margin_reduce_ratio=Decimal("0.5")) as (s, settings, _):
-        big = _long(quantity=Decimal("10"), symbol="BTC_USDT")
-        small = _long(quantity=Decimal("2"), symbol="ETH_USDT")
-        s.add_all([big, small])
-        await s.commit()
-        bus.hard_stops[big.id] = HardStop(position_id=big.id, symbol="BTC_USDT", side="LONG",
+        bus.hard_stops[pos.id] = HardStop(position_id=pos.id, symbol="BTC_USDT", side="LONG",
                                           stop_price=Decimal("95"), quantity=Decimal("10"))
-        pc._last_margin_reduce_ts = 0.0
-        with capture_notifier() as emitted, patch.object(gate_client, "close_position", fake_close), patch.object(
-            gate_client, "get_market_meta", meta
-        ), patch.object(gate_client, "cancel_price_order", cancel):
-            action = await pc.reduce_for_margin(s, settings)
-            again = await pc.reduce_for_margin(s, settings)  # inside cooldown
-        assert action and action["ok"] and not action["full"] and action["cut"] == "5"
-        assert again is None
-        assert closed[0]["symbol"] == "BTC_USDT" and closed[0]["quantity"] == Decimal("5")
-        assert big.quantity == Decimal("5") and big.status == "OPEN" and small.quantity == Decimal("2")
-        assert bus.hard_stops[big.id].quantity == Decimal("5")
-        assert [e for e in emitted if e["event_key"] == "MARGIN_AUTO_REDUCE" and e["level"] == "P0"]
-        order = await s.scalar(select(TradeOrder).where(TradeOrder.exec_channel == "MARGIN_REDUCE"))
-        assert order.status == "FILLED" and order.realized_pnl is not None
-        pc._last_margin_reduce_ts = 0.0
+        with capture_notifier(), patch.object(gate_client, "close_position", fake_close), patch.object(
+            gate_client, "cancel_price_order", cancel
+        ):
+            # 1) full fill (reply without filled_quantity => treated as the requested cut)
+            reply.clear()
+            reply.update({"ok": True, "status": "FILLED", "exchange_order_id": "m1"})
+            r1 = await reduce_position_market(s, settings, pos, Decimal("4"), reason="T", channel="MARGIN_REDUCE")
+            assert r1["ok"] and r1["filled"] == Decimal("4")
+            assert pos.quantity == Decimal("6") and pos.status == "OPEN"
+            assert bus.hard_stops[pos.id].quantity == Decimal("6")
+            assert r1["order"].status == "FILLED" and r1["order"].filled_quantity == Decimal("4")
+            assert r1["order"].realized_pnl is not None
+
+            # 2) IOC partial fill: book only the filled part, keep the remainder OPEN, report failure
+            reply.clear()
+            reply.update({"ok": False, "status": "PARTIAL", "error_code": "CLOSE_PARTIAL",
+                          "filled_quantity": "1", "exchange_order_id": "m2"})
+            r2 = await reduce_position_market(s, settings, pos, Decimal("3"), reason="T", channel="MARGIN_REDUCE")
+            assert not r2["ok"] and r2["filled"] == Decimal("1")
+            assert pos.quantity == Decimal("5") and pos.status == "OPEN"
+            assert r2["order"].status == "PARTIALLY_FILLED" and r2["order"].filled_quantity == Decimal("1")
+
+            # 3) nothing filled: position untouched
+            reply.clear()
+            reply.update({"ok": False, "error_code": "GATE_WRITE_FAILED", "message": "boom"})
+            r3 = await reduce_position_market(s, settings, pos, Decimal("2"), reason="T", channel="MARGIN_REDUCE")
+            assert not r3["ok"] and r3["filled"] == Decimal("0")
+            assert pos.quantity == Decimal("5") and r3["order"].status == "UNKNOWN"
+        assert [c["quantity"] for c in calls] == [Decimal("4"), Decimal("3"), Decimal("2")]
 
 
 TESTS = [
     _pnl_includes_entry_fee_and_funding,
     _slippage_monitor_alerts_but_never_blocks,
-    _margin_auto_reduce,
+    _reduce_position_books_actual_fill,
     _orchestrator_local_tp_and_reverse_exit,
     _pnl_math,
     _trading_day_boundary_uses_timezone,
@@ -868,12 +1153,18 @@ TESTS = [
     _total_notional_cap,
     _max_open_orders,
     _margin_state_blocks_opens,
+    _liq_level_blocks_opens,
+    _liq_settings_validate_ordering,
+    _liq_monitor_failure_is_loud_and_fails_safe,
+    _open_checks_projected_liq_distance,
+    _liq_guard_levels_and_actions,
     _funding_cost_budget_and_stale_data,
     _stop_monitor_local_take_profit,
     _backtest_reverse_exit_is_opt_in,
     _reconciler_books_exchange_take_profit,
     _reconciler_detects_liquidation_from_history,
     _reconciler_unexplained_missing_position_is_still_drift,
+    _reconciler_syncs_quantity_after_direct_liq_reduce,
     _reconciler_adopts_late_filled_entry,
     _reconciler_adoption_rearms_dead_stop,
     _reconciler_unmatched_orphan_alerts_and_optionally_flattens,

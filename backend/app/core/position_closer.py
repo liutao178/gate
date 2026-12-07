@@ -341,95 +341,75 @@ async def close_position_market(
     return {"ok": False, "pnl": ZERO, "order": order, "result": result}
 
 
-_last_margin_reduce_ts: float = 0.0
-MARGIN_REDUCE_COOLDOWN_S = 60.0
+async def reduce_position_market(
+    session: Any,
+    settings: Any,
+    pos: Position,
+    cut: Decimal,
+    *,
+    reason: str,
+    channel: str,
+    id_prefix: str = "t-rd",
+) -> dict[str, Any]:
+    """Reduce-only market PARTIAL close of `cut` contracts (0 < cut < pos.quantity) + bookkeeping.
 
-
-async def reduce_for_margin(session: Any, settings: Any) -> Optional[dict[str, Any]]:
-    """Margin ratio is in REDUCE state: market-reduce the largest-notional open position by
-    `margin_reduce_ratio` (opt-in via `margin_auto_reduce`, TESTNET/LIVE only, 60s cooldown).
-    Caller commits. Returns an action dict or None when nothing was done."""
-    import time
-
-    global _last_margin_reduce_ts
-    if not getattr(settings, "margin_auto_reduce", False) or settings.execution_mode == "DRY_RUN":
-        return None
-    now = time.time()
-    if now - _last_margin_reduce_ts < MARGIN_REDUCE_COOLDOWN_S:
-        return None
-    positions = (await session.scalars(select(Position).where(Position.status == "OPEN"))).all()
-    if not positions:
-        return None
-
-    def notional(p: Position) -> Decimal:
-        px = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol) or p.entry_price
-        return abs(Decimal(str(px)) * Decimal(str(p.quantity)) * Decimal(str(p.contract_multiplier or 1)))
-
-    pos = max(positions, key=notional)
-    async with bus.close_intent_locks[pos.id]:
-        await session.refresh(pos)
-        if pos.status != "OPEN":
-            return None
-        qty = Decimal(str(pos.quantity))
-        ratio = Decimal(str(getattr(settings, "margin_reduce_ratio", None) or "0.5"))
-        meta = await gate_client.get_market_meta(pos.symbol, settings=settings)
-        step = Decimal(str(meta.get("qty_step") or "1"))
-        min_qty = Decimal(str(meta.get("min_qty") or step))
-        cut = (qty * ratio / step).to_integral_value(rounding="ROUND_DOWN") * step
-        full = cut >= qty or (qty - cut) < min_qty
-        if full:
-            cut = qty
-        if cut < min_qty:
-            return None
-        _last_margin_reduce_ts = now
-        if full:
-            res = await close_position_market(
-                session, settings, pos, reason="MARGIN_REDUCE", channel="MARGIN_REDUCE", id_prefix="t-mg"
-            )
-            ok = bool(res.get("ok"))
-        else:
-            cid = f"t-mg-{uuid.uuid4().hex[:16]}"
-            close_side = "SELL" if pos.side == "LONG" else "BUY"
-            order = TradeOrder(
-                client_order_id=cid, strategy_id=pos.strategy_id, symbol=pos.symbol, side=close_side,
-                exec_channel="MARGIN_REDUCE", quantity=cut, requested_quantity=cut,
-                price=bus.latest_prices.get(pos.symbol), execution_mode=settings.execution_mode,
-                status="SUBMITTING", order_type="MARKET", time_in_force="IOC", submitted_at=datetime.utcnow(),
-            )
-            session.add(order)
-            await session.flush()
-            try:
-                result = await gate_client.close_position(
-                    settings, symbol=pos.symbol, side=pos.side, quantity=cut, client_order_id=cid, protective=True
-                )
-            except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "message": str(exc)}
-            ok = bool(result.get("ok"))
-            if ok:
-                fp = result.get("average_fill_price")
-                px = Decimal(str(fp)) if fp else _fallback_price(pos)
-                order.status = "FILLED"
-                order.finished_at = datetime.utcnow()
-                order.exchange_order_id = result.get("exchange_order_id")
-                order.average_fill_price = px
-                order.filled_quantity = cut
-                await finalize_close(
-                    session, settings, pos, exit_price=px, reason="MARGIN_REDUCE", order=order,
-                    channel="MARGIN_REDUCE", quantity=cut, full=False,
-                )
-                pos.quantity = qty - cut
-                pos.stop_version = int(pos.stop_version or 1) + 1
-                hs = bus.hard_stops.get(pos.id)
-                if hs is not None:
-                    hs.quantity = pos.quantity
-            else:
-                order.status = "UNKNOWN"
-                order.last_error_message = str(result.get("message") or "")
-        await notifier.emit(
-            event_key="MARGIN_AUTO_REDUCE",
-            level="P0",
-            title="保证金不足：已自动降仓" if ok else "保证金不足：自动降仓失败",
-            message=f"{pos.symbol} {pos.side} 减仓 {cut}/{qty}（{'全平' if full else '部分'}）",
-            dedupe_key=f"margin-reduce:{pos.id}:{int(now // 60)}",
+    Books what the exchange actually executed (`filled_quantity`), not what was requested: an IOC close that
+    only partly fills (`CLOSE_PARTIAL`) books the filled part, keeps the position OPEN with the remainder and
+    reports ok=False so the caller retries/escalates. Caller holds the close lock & commits.
+    """
+    qty = Decimal(str(pos.quantity))
+    cut = Decimal(str(cut))
+    cid = f"{id_prefix}-{uuid.uuid4().hex[:16]}"
+    close_side = "SELL" if pos.side == "LONG" else "BUY"
+    order = TradeOrder(
+        client_order_id=cid, strategy_id=pos.strategy_id, symbol=pos.symbol, side=close_side,
+        exec_channel=channel, quantity=cut, requested_quantity=cut,
+        price=bus.latest_prices.get(pos.symbol), execution_mode=settings.execution_mode,
+        status="SUBMITTING", order_type="MARKET", time_in_force="IOC", submitted_at=datetime.utcnow(),
+    )
+    session.add(order)
+    await session.flush()
+    try:
+        result = await gate_client.close_position(
+            settings, symbol=pos.symbol, side=pos.side, quantity=cut, client_order_id=cid, protective=True
         )
-        return {"action": "MARGIN_REDUCE", "position_id": pos.id, "cut": str(cut), "full": full, "ok": ok}
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "message": str(exc), "error_code": "CLOSE_EXCEPTION"}
+
+    if result.get("ok"):
+        filled = Decimal(str(result.get("filled_quantity") or cut))
+    elif result.get("error_code") == "CLOSE_PARTIAL":
+        filled = Decimal(str(result.get("filled_quantity") or 0))
+    else:
+        filled = ZERO
+    filled = max(ZERO, min(filled, cut))
+
+    if filled > 0:
+        fp = result.get("average_fill_price")
+        px = Decimal(str(fp)) if fp else _fallback_price(pos)
+        order.status = "FILLED" if filled == cut else "PARTIALLY_FILLED"
+        order.finished_at = datetime.utcnow()
+        order.exchange_order_id = result.get("exchange_order_id")
+        order.average_fill_price = px
+        order.filled_quantity = filled
+        await finalize_close(
+            session, settings, pos, exit_price=px, reason=reason, order=order,
+            channel=channel, quantity=filled, full=False,
+        )
+        pos.quantity = qty - filled
+        pos.stop_version = int(pos.stop_version or 1) + 1
+        hs = bus.hard_stops.get(pos.id)
+        if hs is not None:
+            hs.quantity = pos.quantity
+    else:
+        order.status = "UNKNOWN"
+        order.last_error_code = result.get("error_code")
+        order.last_error_message = str(result.get("message") or "")
+    return {
+        "ok": bool(result.get("ok")) and filled == cut,
+        "filled": filled,
+        "requested": cut,
+        "order": order,
+        "result": result,
+    }
+

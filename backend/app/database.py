@@ -49,6 +49,17 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("system_settings", "equity_peak_usdt", "NUMERIC(18,8)"),
     ("system_settings", "margin_auto_reduce", "BOOLEAN DEFAULT 0"),
     ("system_settings", "margin_reduce_ratio", "NUMERIC(18,8) DEFAULT 0.5"),
+    ("system_settings", "liq_watch_distance_pct", "NUMERIC(18,8) DEFAULT 0.10"),
+    ("system_settings", "liq_warn_distance_pct", "NUMERIC(18,8) DEFAULT 0.05"),
+    ("system_settings", "liq_critical_distance_pct", "NUMERIC(18,8) DEFAULT 0.03"),
+    ("system_settings", "liq_flatten_distance_pct", "NUMERIC(18,8) DEFAULT 0.015"),
+    ("system_settings", "liq_target_distance_pct", "NUMERIC(18,8) DEFAULT 0.06"),
+    ("system_settings", "liq_reduce_cooldown_sec", "INTEGER DEFAULT 30"),
+    ("system_settings", "liq_monitor_interval_sec", "INTEGER DEFAULT 5"),
+    ("system_settings", "min_liq_distance_pct", "NUMERIC(18,8) DEFAULT 0.08"),
+    ("system_settings", "stop_to_liq_ratio_max", "NUMERIC(18,8) DEFAULT 0.5"),
+    ("system_settings", "liq_maintenance_rate_assumed", "NUMERIC(18,8) DEFAULT 0.005"),
+    ("system_settings", "liq_auto_lower_leverage", "BOOLEAN DEFAULT 1"),
     ("positions", "entry_order_id", "VARCHAR(64)"),
 ]
 

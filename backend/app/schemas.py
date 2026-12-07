@@ -114,6 +114,17 @@ class SettingsUpdate(BaseModel):
     auto_flatten_on_drift: Optional[bool] = None
     margin_auto_reduce: Optional[bool] = None
     margin_reduce_ratio: Optional[Decimal] = None
+    liq_watch_distance_pct: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    liq_warn_distance_pct: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    liq_critical_distance_pct: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    liq_flatten_distance_pct: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    liq_target_distance_pct: Optional[Decimal] = Field(default=None, gt=0, lt=1)
+    liq_reduce_cooldown_sec: Optional[int] = Field(default=None, ge=5, le=3600)
+    liq_monitor_interval_sec: Optional[int] = Field(default=None, ge=1, le=60)
+    min_liq_distance_pct: Optional[Decimal] = Field(default=None, ge=0, lt=1)
+    stop_to_liq_ratio_max: Optional[Decimal] = Field(default=None, gt=0, le=1)
+    liq_maintenance_rate_assumed: Optional[Decimal] = Field(default=None, gt=0, lt=0.2)
+    liq_auto_lower_leverage: Optional[bool] = None
     alert_webhook_url: Optional[str] = None
     alert_silence_seconds: Optional[int] = None
     max_open_orders: Optional[int] = None
@@ -204,6 +215,17 @@ class SettingsOut(BaseModel):
     auto_flatten_on_drift: bool = False
     margin_auto_reduce: bool = False
     margin_reduce_ratio: Decimal = Decimal("0.5")
+    liq_watch_distance_pct: Decimal = Decimal("0.10")
+    liq_warn_distance_pct: Decimal = Decimal("0.05")
+    liq_critical_distance_pct: Decimal = Decimal("0.03")
+    liq_flatten_distance_pct: Decimal = Decimal("0.015")
+    liq_target_distance_pct: Decimal = Decimal("0.06")
+    liq_reduce_cooldown_sec: int = 30
+    liq_monitor_interval_sec: int = 5
+    min_liq_distance_pct: Decimal = Decimal("0.08")
+    stop_to_liq_ratio_max: Decimal = Decimal("0.5")
+    liq_maintenance_rate_assumed: Decimal = Decimal("0.005")
+    liq_auto_lower_leverage: bool = True
     alert_webhook_url: Optional[str] = None
     alert_silence_seconds: int = 300
     max_open_orders: int
