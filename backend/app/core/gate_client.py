@@ -19,6 +19,9 @@ from app.core.time_sync import time_sync
 from app.models import SystemSetting
 
 
+MIN_TRIGGER_EXPIRATION_S = 86400
+
+
 @dataclass(order=True)
 class WriteRequest:
     priority: int
@@ -169,21 +172,96 @@ class GateClient:
                 return "PRICE_INVALID"
         return None
 
+    def _transient_mode_settings(self, settings: SystemSetting, mode: str) -> SystemSetting:
+        """Non-persisted copy that forces credential selection for a mode (GET probes only)."""
+        return SystemSetting(
+            execution_mode=mode,
+            mock_market=False,
+            gate_live_api_key_enc=settings.gate_live_api_key_enc,
+            gate_live_api_secret_enc=settings.gate_live_api_secret_enc,
+            gate_live_base_url=settings.gate_live_base_url,
+            gate_testnet_api_key_enc=settings.gate_testnet_api_key_enc,
+            gate_testnet_api_secret_enc=settings.gate_testnet_api_secret_enc,
+            gate_testnet_base_url=settings.gate_testnet_base_url,
+            gate_rate_limit_backoff_ms=settings.gate_rate_limit_backoff_ms or 200,
+        )
+
+    async def probe_mode_credentials(self, settings: SystemSetting, mode: str) -> dict[str, Any]:
+        """Read-only auth check for TESTNET or LIVE keys, independent of execution_mode."""
+        if mode not in {"TESTNET", "LIVE"}:
+            return {"mode": mode, "configured": False, "ok": False, "error": "invalid mode"}
+        probe = self._transient_mode_settings(settings, mode)
+        key, secret, base = self._credentials(probe)
+        if not key or not secret:
+            return {"mode": mode, "configured": False, "ok": False, "base_url": base, "error": "key not configured"}
+        try:
+            ts = await time_sync.sync(base)
+            if ts.get("severity") == "CRITICAL":
+                return {
+                    "mode": mode,
+                    "configured": True,
+                    "ok": False,
+                    "base_url": base,
+                    "time_sync": ts,
+                    "error": ts.get("error") or "clock skew",
+                }
+            acct = await self._request(probe, "GET", f"/futures/{self.SETTLE}/accounts", auth=True)
+            available = (acct or {}).get("available") if isinstance(acct, dict) else None
+            return {
+                "mode": mode,
+                "configured": True,
+                "ok": True,
+                "base_url": base,
+                "time_sync": ts,
+                "available": available,
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            hint = None
+            err = str(exc)
+            if "INVALID_KEY" in err and mode == "TESTNET":
+                hint = (
+                    "Testnet Key 必须是 Gate「模拟交易/模拟合约」专用 Key（实盘 Key 不可用）；"
+                    "Base URL 应为 https://api-testnet.gateapi.io/api/v4"
+                )
+            return {
+                "mode": mode,
+                "configured": True,
+                "ok": False,
+                "base_url": base,
+                "error": err,
+                "hint": hint,
+            }
+
     async def health_check(self, settings: SystemSetting) -> dict[str, Any]:
+        # Always probe stored Testnet/Live keys (GET /accounts only) so DRY_RUN does not
+        # falsely report "Gate OK" when the saved Testnet key is invalid.
+        credential_probes = {
+            "TESTNET": await self.probe_mode_credentials(settings, "TESTNET"),
+            "LIVE": await self.probe_mode_credentials(settings, "LIVE"),
+        }
+
         if settings.execution_mode == "DRY_RUN":
             self.status = "MOCK"
             self.last_error = None
             self.base_url = "mock://dry-run"
             ts = await time_sync.sync()
             bus.time_offset_ms = float(ts.get("offset_ms") or 0)
+            configured = [p for p in credential_probes.values() if p.get("configured")]
+            keys_ok = all(p.get("ok") for p in configured) if configured else True
             return {
-                "ok": True,
+                "ok": True,  # mock execution itself is always fine; key state is in credentials_ok
+                "credentials_ok": keys_ok,
                 "status": self.status,
                 "base_url": self.base_url,
                 "probe": {"ok": True, "mode": "mock"},
                 "time_sync": ts,
                 "key_permissions": {"futures_read": True, "note": "dry-run mock"},
+                "credential_probes": credential_probes,
                 "error": None,
+                "credential_error": None
+                if keys_ok
+                else next((p.get("error") for p in configured if not p.get("ok")), "credential probe failed"),
             }
 
         key, secret, base = self._credentials(settings)
@@ -191,7 +269,13 @@ class GateClient:
         if not key or not secret:
             self.status = "UNVERIFIED"
             self.last_error = "Gate API key/secret not configured for current mode"
-            return {"ok": False, "status": self.status, "error": self.last_error, "base_url": base}
+            return {
+                "ok": False,
+                "status": self.status,
+                "error": self.last_error,
+                "base_url": base,
+                "credential_probes": credential_probes,
+            }
 
         try:
             ts = await time_sync.sync(base)
@@ -205,6 +289,7 @@ class GateClient:
                     "base_url": base,
                     "time_sync": ts,
                     "error": self.last_error,
+                    "credential_probes": credential_probes,
                 }
 
             meta = await self._request(
@@ -237,6 +322,7 @@ class GateClient:
                 },
                 "time_sync": ts,
                 "key_permissions": self.key_permissions,
+                "credential_probes": credential_probes,
                 "error": None,
             }
         except Exception as exc:  # noqa: BLE001
@@ -248,6 +334,7 @@ class GateClient:
                 "status": self.status,
                 "base_url": base,
                 "key_permissions": self.key_permissions,
+                "credential_probes": credential_probes,
                 "error": self.last_error,
             }
 
@@ -551,7 +638,9 @@ class GateClient:
                 "price_type": pt,
                 "price": str(trigger_price),
                 "rule": rule,
-                "expiration": int(expiration) if expiration and expiration > 0 else 86400 * 7,
+                # Gate rejects conditional orders with expiration < 86400s (AUTO_INVALID_PARAM_TRIGGER_EXPIRATION,
+                # verified on testnet); a too-small value would make every entry fail protection and get flattened.
+                "expiration": max(MIN_TRIGGER_EXPIRATION_S, int(expiration)) if expiration and expiration > 0 else 86400 * 7,
             },
         }
         try:

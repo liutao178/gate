@@ -325,7 +325,7 @@ export default function StrategyManager() {
 
       <Drawer
         open={open}
-        width={560}
+        size={560}
         onClose={() => setOpen(false)}
         title={editingId ? "编辑策略" : "新建策略"}
         extra={

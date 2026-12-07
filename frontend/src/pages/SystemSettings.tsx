@@ -85,7 +85,7 @@ export default function SystemSettings() {
         本机免登录，仅 127.0.0.1 可访问。交易经 Gate REST/WS 直连，无 MCP。
       </Typography.Paragraph>
       <Form form={form} layout="vertical" onFinish={save}>
-        <Card title="卡片一：交易模式与行情源" style={{ marginBottom: 12 }}>
+        <Card title="交易模式与行情源" style={{ marginBottom: 12 }}>
           <Form.Item name="execution_mode" label="执行模式">
             <Select options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v }))} />
           </Form.Item>
@@ -97,7 +97,7 @@ export default function SystemSettings() {
           </Form.Item>
         </Card>
 
-        <Card title="卡片二：全局硬风控红线（v1.0.5）" style={{ marginBottom: 12 }}>
+        <Card title="全局硬风控红线" style={{ marginBottom: 12 }}>
           <Space wrap size="large">
             <Form.Item name="account_equity_usdt" label="Dry-Run 权益">
               <InputNumber style={{ width: 160 }} />
@@ -149,7 +149,7 @@ export default function SystemSettings() {
           </Space>
         </Card>
 
-        <Card title="卡片三：AI 调用预算" style={{ marginBottom: 12 }}>
+        <Card title="AI 调用预算" style={{ marginBottom: 12 }}>
           <Space wrap size="large">
             <Form.Item name="ai_max_calls_per_minute" label="每分钟调用">
               <InputNumber style={{ width: 140 }} />
@@ -175,7 +175,7 @@ export default function SystemSettings() {
           </Space>
         </Card>
 
-        <Card title="卡片四：Gate 写入限流与优先级" style={{ marginBottom: 12 }}>
+        <Card title="Gate 写入限流与优先级" style={{ marginBottom: 12 }}>
           <Space wrap size="large">
             <Form.Item name="gate_write_min_interval_ms" label="下单最小间隔 ms（≥10）">
               <InputNumber style={{ width: 160 }} min={10} />
@@ -192,7 +192,7 @@ export default function SystemSettings() {
           </Space>
         </Card>
 
-        <Card title="卡片五：AI 供应商与 Gate 连接" style={{ marginBottom: 12 }}>
+        <Card title="AI 供应商与 Gate 连接" style={{ marginBottom: 12 }}>
           <Form.Item name="ai_provider" label="AI 供应商">
             <Select
               options={[
@@ -234,7 +234,20 @@ export default function SystemSettings() {
           <Form.Item name="gate_live_base_url" label="Gate Live Base URL">
             <Input />
           </Form.Item>
-          <Form.Item name="gate_testnet_api_key" label="Testnet API Key" extra={keyStatus(info.gate_testnet_api_key_mask)}>
+          <Form.Item
+            name="gate_testnet_api_key"
+            label="Testnet API Key"
+            extra={
+              <>
+                {keyStatus(info.gate_testnet_api_key_mask)}
+                <div>
+                  <Typography.Text type="secondary">
+                    使用 Gate「模拟交易」专用 Key，Base URL 为 https://api-testnet.gateapi.io/api/v4；实盘 Key 会报 INVALID_KEY。
+                  </Typography.Text>
+                </div>
+              </>
+            }
+          >
             <Input.Password />
           </Form.Item>
           <Form.Item name="gate_testnet_api_secret" label="Testnet API Secret" extra={keyStatus(info.gate_testnet_api_secret_mask)}>
@@ -249,26 +262,38 @@ export default function SystemSettings() {
           <Button
             onClick={async () => {
               const res = await testGate();
-              if (res.ok) {
-                const perm = res.data?.key_permissions;
-                message.success(
-                  `Gate ${res.data.status}` +
-                    (perm?.futures_read ? " · 合约只读OK" : "") +
-                    (res.data?.time_sync?.offset_ms != null
-                      ? ` · 时钟偏移 ${Math.round(res.data.time_sync.offset_ms)}ms`
-                      : "")
-                );
-              } else message.warning(res.data?.error || res.message || "Gate 未通过");
+              const probes = res.data?.credential_probes || {};
+              const tn = probes.TESTNET;
+              const lv = probes.LIVE;
+              const parts: string[] = [`模式 ${res.data?.status || "?"}`];
+              if (tn?.configured) {
+                parts.push(tn.ok ? `Testnet OK` : `Testnet 失败: ${tn.error || "unknown"}`);
+              } else {
+                parts.push("Testnet 未配置");
+              }
+              if (lv?.configured) {
+                parts.push(lv.ok ? `Live OK` : `Live 失败: ${lv.error || "unknown"}`);
+              } else {
+                parts.push("Live 未配置");
+              }
+              if (tn?.hint) parts.push(tn.hint);
+              const text = parts.join(" · ");
+              if (res.ok && (!tn?.configured || tn.ok) && (!lv?.configured || lv.ok)) {
+                message.success(text);
+              } else {
+                message.warning(text || res.data?.error || res.message || "Gate 未通过");
+              }
+              console.log("Gate credential probes", probes);
             }}
           >
-            测试 Gate 连通性（含时钟/权限）
+            测试 Gate 连通性（含 Testnet/Live Key）
           </Button>
           <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
-            Live Key 创建建议：只勾选合约交易、关闭提现、绑定 IP 白名单。
+            Live Key 创建建议：只勾选合约交易、关闭提现、绑定 IP 白名单。即使当前是 DRY_RUN，上方按钮也会真实探测已保存的 Testnet/Live Key（只读 GET）。
           </Typography.Paragraph>
         </Card>
 
-        <Card title="卡片六：告警配置" style={{ marginBottom: 12 }}>
+        <Card title="告警配置" style={{ marginBottom: 12 }}>
           <Form.Item name="alert_webhook_url" label="Webhook URL（可选）">
             <Input placeholder="https://..." />
           </Form.Item>
@@ -277,7 +302,7 @@ export default function SystemSettings() {
           </Form.Item>
         </Card>
 
-        <Card title="卡片七：条件单 auto_size Testnet 核对" style={{ marginBottom: 12 }}>
+        <Card title="条件单 auto_size Testnet 核对" style={{ marginBottom: 12 }}>
           <Typography.Paragraph type="secondary">
             Live 前请在 Testnet 逐项核对 PRD §9.1；仅预览 payload 不会真实下单。
           </Typography.Paragraph>

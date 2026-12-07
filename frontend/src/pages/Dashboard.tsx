@@ -86,7 +86,7 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col span={8}>
-          <Card title="双通道事件流" styles={{ body: { maxHeight: 400, overflow: "auto" } }}>
+          <Card title="事件流" styles={{ body: { maxHeight: 400, overflow: "auto" } }}>
             <Timeline
               items={events.map((e: any) => ({
                 color:

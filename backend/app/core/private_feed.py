@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import logging
@@ -8,6 +8,7 @@ from typing import Any, Optional
 from app.core.fill_ingest import ingest_orders, ingest_user_trades
 from app.core.notifier import notifier
 from app.core.reconciler import reconciler
+from app.core.gate_endpoints import futures_ws_host
 from app.core.shared_bus import bus
 from app.database import SessionLocal, get_system_settings
 
@@ -128,6 +129,7 @@ class PrivateFeed:
             app="futures",
             settle="usdt",
             test_net=test_net,
+            host=futures_ws_host(test_net),
             api_key=api_key,
             api_secret=api_secret,
             max_retry=20,

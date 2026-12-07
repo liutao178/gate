@@ -706,7 +706,7 @@ COOLDOWN 开启流程（`open_cooldown_from_news`）：
 
 | 页面 | 功能 |
 | --- | --- |
-| **交易总览** `/` | 权益/今日盈亏、策略运行数、今日触发/拦截、敞口占比；K 线图（BTC/ETH/SOL，固定 15m，成交标记）；"双通道事件流"时间线；活跃持仓表（方向/数量/开仓价/标记价/止损/止盈/持仓模式/保证金/止损版本/杠杆/浮盈亏）+ **手动市价平仓** |
+| **交易总览** `/` | 权益/今日盈亏、策略运行数、今日触发/拦截、敞口占比；K 线图（BTC/ETH/SOL，固定 15m，成交标记）；"事件流"时间线；活跃持仓表（方向/数量/开仓价/标记价/止损/止盈/持仓模式/保证金/止损版本/杠杆/浮盈亏）+ **手动市价平仓** |
 | **策略管理** `/strategies` | 策略列表（版本、类型、AI 开关、最新回测 PF/DD/n）；新建/编辑三步抽屉（基础 → EMA/ATR/止损止盈倍数 → AI 开关、Prompt、风险占比、杠杆、触发价类型、保护单过期）；启停开关、试运行（轮询结果）、回测、事件窗对比弹窗、指标、归档 |
 | **消息情报** `/news` | 阶段/信任/时钟/lease/窗口标签；刷新模板、手动创建事件、导入 CSV；日历表；快讯表 + 粘贴入库；复核队列（有效/误报）；风控姿态 JSON + 活动窗口（剩余时间/合并/延长）+ 人工解除；确认数据；数据源健康；NewsIntel 设置表单（含 Webhook 密钥/Token 轮换，危险项二次确认） |
 | **流水审计** `/logs` | 四个 Tab：委托与成交流水、AI 研判与风控审计（含决策快照弹窗）、对账记录、告警；各取最近 50 条 |
@@ -790,7 +790,22 @@ COOLDOWN 开启流程（`open_cooldown_from_news`）：
 
 > **状态（2026-12-06）：G-01 ~ G-08 代码与单元测试已补齐（✅）。**标"待 Testnet 核对"的项依赖 Gate 接口字段（`price_orders/{id}`、`position_close`、`accounts`、WS `orders/usertrades`），目前按文档编写、以 mock 单测验证，**上 LIVE 前必须在 Testnet 实测一遍**。
 >
-> **已用只读脚本核对（2026-12-06，LIVE 账户，仅 GET）**：`python -m scripts.verify_gate_fields --mode LIVE|TESTNET`。已确认字段存在且类型符合预期：`accounts`（`total/available/unrealised_pnl/maintenance_margin/position_margin`）、`positions`、`position_close`（`time(秒)/side/pnl/text/long_price/short_price`，并确认 `side=long` 时 `short_price` 为平仓价、`long_price` 为开仓价）、`account_book?type=fund`（`time/change/type`）、`orders`（`id/text/size/left/fill_price/status/finish_as/is_reduce_only`）、`my_trades`（`id/order_id/size/price/fee`）。**仍需 Testnet 下单实测**：已触发的条件单 `price_orders/{id}` 的 `status=finished/finish_as=succeeded`（该账户暂无已触发条件单）、WS 推送载荷（REST 同形，但 WS 未实连验证）、止盈止损触发后的完整对账、挂单后成交接管、Kill Switch 真实撤单、自动降仓。下表"依据"栏为原缺口成因，"剩余"栏为本次未做/需注意事项。
+> **已用只读脚本核对（2026-12-06，LIVE 账户，仅 GET）**：`python -m scripts.verify_gate_fields --mode LIVE|TESTNET`。已确认字段存在且类型符合预期：`accounts`（`total/available/unrealised_pnl/maintenance_margin/position_margin`）、`positions`、`position_close`（`time(秒)/side/pnl/text/long_price/short_price`，并确认 `side=long` 时 `short_price` 为平仓价、`long_price` 为开仓价）、`account_book?type=fund`（`time/change/type`）、`orders`（`id/text/size/left/fill_price/status/finish_as/is_reduce_only`）、`my_trades`（`id/order_id/size/price/fee`）。下表"依据"栏为原缺口成因，"剩余"栏为本次未做/需注意事项。
+>
+> **已在 Gate 模拟交易（Testnet）下单实测（2026-12-07）**：`python -m scripts.testnet_e2e`（仅允许 testnet 地址，开 1 张 BTC_USDT 最小仓，结束自动平仓/撤单）。27/29 项通过，已确认：
+> - 入口：LIMIT GTC 成交 + 同步建 SL/TP 条件单（`auto_size=close_long`，`status=open`）；`get_positions` 解析正确。
+> - 条件单触发：`price_orders/{id}` → `status=finished` + `finish_as=succeeded`；仓位被交易所平掉；`position_close` 出现记录（`long_price/short_price/pnl/pnl_fee…`）。
+> - **交易所侧平仓后另一条 SL/TP 仍保持 `open`**（残留风险属实，`finalize_close` 撤残留条件单是必要的）；`cancel_price_order` 成功。
+> - Kill Switch：真实撤掉 `t-` 开仓挂单，`foreign_skipped` 逻辑不动手动单。
+> - 私有 WS（`futures.orders / usertrades / positions`）在新地址收到推送，字段满足 `fill_ingest`。
+> - 历史接口 `orders(finished)` / `my_trades`（含 `fee`）均有数据。
+>
+> **本次实测发现并已修复/记录的 3 个问题**：
+> 1. **Gate 模拟交易地址已变**：REST `https://api-testnet.gateapi.io/api/v4`，WS `wss://ws-testnet.gate.com/v4/ws/futures/usdt`。旧 `fx-api-testnet.gateio.ws` 对「模拟交易」Key 返回 `INVALID_KEY`；`gate_ws` SDK 的 `test_net=True` 仍默认旧 WS 地址，已改为显式传 host（`core/gate_endpoints.py`）；默认值与已存库的旧 URL 均已迁移。
+> 2. **条件单 `trigger.expiration` 最小 86400 秒**（小于则 `AUTO_INVALID_PARAM_TRIGGER_EXPIRATION`，开仓后保护失败 → 系统会按设计立即平仓）。已在 `place_price_order` 中钳制到 ≥86400，并给 `protection_expiration_seconds` 加了 `ge=86400` 校验。
+> 3. 触发价必须在现价"未满足"一侧，否则 `AUTO_TRIGGER_PRICE_GREATE_MARK / LESS_MARK`；价格在读 ticker 与下条件单之间跳动时极近的触发价也会被拒（竞态，保护失败时系统走"立即平仓"安全路径）。
+>
+> **仍未实测**：挂单后迟到成交的接管（ORPHAN_ADOPTED）、自动降仓（`MARGIN_AUTO_REDUCE`，需把保证金率压到阈值）、强平/ADL 识别、系统在 TESTNET 模式下的完整策略闭环（需启动后端并让策略真实出信号）。
 
 | # | 缺口 | 依据 | 建议 |
 | --- | --- | --- | --- |

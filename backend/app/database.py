@@ -70,6 +70,14 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _migrate_columns(conn)
+        # Gate moved "模拟交易" (futures testnet) to a new host; old fx-api-testnet keys no longer match it.
+        await conn.execute(
+            text(
+                "UPDATE system_settings SET gate_testnet_base_url = :new "
+                "WHERE gate_testnet_base_url LIKE '%fx-api-testnet.gateio.ws%'"
+            ),
+            {"new": "https://api-testnet.gateapi.io/api/v4"},
+        )
         await conn.execute(text("PRAGMA journal_mode=WAL"))
     async with SessionLocal() as session:
         await seed_defaults(session)

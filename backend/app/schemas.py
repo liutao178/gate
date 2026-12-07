@@ -28,7 +28,7 @@ class StrategyCreate(BaseModel):
     risk_per_trade_pct: Decimal = Decimal("0.01")
     stop_trigger_price_type: str = "MARK"
     take_profit_trigger_price_type: str = "MARK"
-    protection_expiration_seconds: int = 604800
+    protection_expiration_seconds: int = Field(default=604800, ge=86400)  # Gate minimum is 1 day
     target_leverage: Decimal = Decimal("1")
     status: str = "PAUSED"
 
@@ -46,7 +46,7 @@ class StrategyUpdate(BaseModel):
     risk_per_trade_pct: Optional[Decimal] = None
     stop_trigger_price_type: Optional[str] = None
     take_profit_trigger_price_type: Optional[str] = None
-    protection_expiration_seconds: Optional[int] = None
+    protection_expiration_seconds: Optional[int] = Field(default=None, ge=86400)
     target_leverage: Optional[Decimal] = None
     status: Optional[str] = None
 

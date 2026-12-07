@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import logging
@@ -11,6 +11,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 
 from app.core.gate_client import gate_client
+from app.core.gate_endpoints import futures_ws_host
 from app.core.notifier import notifier
 from app.core.shared_bus import MarketEvent, bus
 from app.core.strategy_engine import evaluate_strategy
@@ -195,6 +196,7 @@ class MarketFeed:
                     app="futures",
                     settle="usdt",
                     test_net=test_net,
+                    host=futures_ws_host(test_net),
                     max_retry=20,
                     ping_interval=5,
                 )

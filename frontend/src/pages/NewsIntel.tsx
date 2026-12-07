@@ -37,6 +37,20 @@ import {
   decideNewsReview,
 } from "../api/client";
 
+const CATEGORY_LABELS: Record<string, string> = {
+  FED: "美联储",
+  MACRO_DATA: "宏观数据",
+  GEO_ENERGY: "地缘能源",
+  GOLD_FLOW: "黄金流向",
+  CRYPTO_NATIVE: "加密原生",
+  TECH_SWAN: "技术黑天鹅",
+};
+
+function categoryLabel(v?: string) {
+  if (!v) return "-";
+  return CATEGORY_LABELS[v] || v;
+}
+
 export default function NewsIntelPage() {
   const [state, setState] = useState<any>(null);
   const [calendar, setCalendar] = useState<any[]>([]);
@@ -189,7 +203,12 @@ export default function NewsIntelPage() {
                   render: (v) => <Tag color={v === "A" ? "red" : v === "B" ? "orange" : "default"}>{v}</Tag>,
                 },
                 { title: "标题", dataIndex: "title" },
-                { title: "分类", dataIndex: "category", width: 120 },
+                {
+                  title: "分类",
+                  dataIndex: "category",
+                  width: 120,
+                  render: (v) => categoryLabel(v),
+                },
                 { title: "Scope", dataIndex: "scope", width: 90 },
                 {
                   title: "备注",
@@ -232,7 +251,12 @@ export default function NewsIntelPage() {
                   render: (v) => <Tag color={v === "A" ? "red" : "default"}>{v}</Tag>,
                 },
                 { title: "标题", dataIndex: "title" },
-                { title: "分类", dataIndex: "category", width: 120 },
+                {
+                  title: "分类",
+                  dataIndex: "category",
+                  width: 120,
+                  render: (v) => categoryLabel(v),
+                },
               ]}
             />
           </Card>
@@ -405,7 +429,7 @@ export default function NewsIntelPage() {
                   <InputNumber min={1} max={600} style={{ width: "100%" }} />
                 </Form.Item>
                 <Form.Item label="Webhook HMAC 密钥">
-                  <Space direction="vertical" style={{ width: "100%" }}>
+                  <Space orientation="vertical" style={{ width: "100%" }}>
                     <Typography.Text type="secondary">
                       {settings.webhook_secret_configured
                         ? `已配置：${settings.webhook_secret_masked}`
@@ -429,7 +453,7 @@ export default function NewsIntelPage() {
                   </Space>
                 </Form.Item>
                 <Form.Item label="本机手动推入 Token">
-                  <Space direction="vertical" style={{ width: "100%" }}>
+                  <Space orientation="vertical" style={{ width: "100%" }}>
                     <Typography.Text type="secondary">
                       {settings.manual_token_configured ? "已配置（前端内存注入，不落 localStorage）" : "未配置"}
                     </Typography.Text>
@@ -458,7 +482,7 @@ export default function NewsIntelPage() {
         open={eventOpen}
         onCancel={() => setEventOpen(false)}
         onOk={() => form.submit()}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={form}
@@ -493,9 +517,9 @@ export default function NewsIntelPage() {
           </Form.Item>
           <Form.Item name="category" label="分类">
             <Select
-              options={["FED", "MACRO_DATA", "GEO_ENERGY", "CRYPTO_NATIVE", "TECH_SWAN"].map((v) => ({
-                value: v,
-                label: v,
+              options={Object.entries(CATEGORY_LABELS).map(([value, label]) => ({
+                value,
+                label,
               }))}
             />
           </Form.Item>

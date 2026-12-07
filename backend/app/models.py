@@ -281,7 +281,7 @@ class SystemSetting(Base):
     gate_live_api_key_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     gate_live_api_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     gate_testnet_base_url: Mapped[str] = mapped_column(
-        String(256), default="https://fx-api-testnet.gateio.ws/api/v4"
+        String(256), default="https://api-testnet.gateapi.io/api/v4"
     )
     gate_live_base_url: Mapped[str] = mapped_column(String(256), default="https://api.gateio.ws/api/v4")
     gate_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED")
