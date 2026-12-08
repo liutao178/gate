@@ -20,12 +20,15 @@ import {
   deleteStrategy,
   getRun,
   getStrategyMetrics,
+  getVenue,
+  importStrategiesFromGate,
   listStrategies,
   runBacktest,
   runOnce,
   toggleStrategy,
   updateStrategy,
 } from "../api/client";
+import { useVenue } from "../venue/VenueContext";
 
 const STRATEGY_TYPE_LABELS: Record<string, string> = {
   EMA_PULLBACK: "EMA 趋势回调",
@@ -39,27 +42,30 @@ const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABELS).map(([value, 
   label,
 }));
 
-const emptyForm = {
-  name: "",
-  strategy_type: "EMA_PULLBACK",
-  market_type: "futures",
-  symbol: "BTC_USDT",
-  timeframe: "15m",
-  enable_ai_filter: true,
-  risk_per_trade_pct: 0.01,
-  target_leverage: 2,
-  stop_trigger_price_type: "MARK",
-  take_profit_trigger_price_type: "MARK",
-  protection_expiration_seconds: 604800,
-  custom_prompt: "",
-  params_json: {
-    ema_fast: 20,
-    ema_slow: 50,
-    atr_period: 14,
-    sl_atr_mult: 1.5,
-    tp_atr_mult: 2.5,
-  },
-};
+function emptyFormForVenue() {
+  const gold = getVenue() === "gold";
+  return {
+    name: "",
+    strategy_type: "EMA_PULLBACK",
+    market_type: gold ? "cfd" : "futures",
+    symbol: gold ? "XAUUSD" : "BTC_USDT",
+    timeframe: "15m",
+    enable_ai_filter: !gold,
+    risk_per_trade_pct: 0.01,
+    target_leverage: gold ? 1 : 2,
+    stop_trigger_price_type: gold ? "LAST" : "MARK",
+    take_profit_trigger_price_type: gold ? "LAST" : "MARK",
+    protection_expiration_seconds: 604800,
+    custom_prompt: "",
+    params_json: {
+      ema_fast: 20,
+      ema_slow: 50,
+      atr_period: 14,
+      sl_atr_mult: 1.5,
+      tp_atr_mult: 2.5,
+    },
+  };
+}
 
 const MODE_LABELS: Record<string, string> = {
   off: "off（基线，忽略事件窗）",
@@ -131,23 +137,47 @@ function NewsCompare({ data }: { data: any }) {
 }
 
 export default function StrategyManager() {
+  const { venue } = useVenue();
+  const isGold = venue === "gold";
   const [rows, setRows] = useState<any[]>([]);
   const [open, setOpen] = useState(false);
   const [step, setStep] = useState(0);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [importing, setImporting] = useState(false);
   const [form] = Form.useForm();
   const [cmp, setCmp] = useState<{ name: string; data: any } | null>(null);
 
   const reload = async () => setRows(await listStrategies());
   useEffect(() => {
+    setRows([]);
     reload().catch(console.error);
-  }, []);
+  }, [venue]);
 
   const openCreate = () => {
     setEditingId(null);
-    form.setFieldsValue(emptyForm);
+    form.setFieldsValue(emptyFormForVenue());
     setStep(0);
     setOpen(true);
+  };
+
+  const importFromGate = async (overwrite = false) => {
+    setImporting(true);
+    try {
+      const res = await importStrategiesFromGate({
+        overwrite_params: overwrite,
+        force_symbol: "XAUUSD",
+      });
+      if (!res.ok) throw new Error(res.message || "import failed");
+      const d = res.data || {};
+      message.success(
+        `已从 Gate 导入：新建 ${d.created ?? 0} · 更新 ${d.updated ?? 0} · 跳过 ${d.skipped ?? 0}`,
+      );
+      await reload();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || e.message || "导入失败（请确认 Gate 后端已启动）");
+    } finally {
+      setImporting(false);
+    }
   };
 
   const openEdit = (row: any) => {
@@ -172,12 +202,30 @@ export default function StrategyManager() {
 
   return (
     <div className="page-wrap">
-      <Space style={{ marginBottom: 12 }}>
+      <Space style={{ marginBottom: 12 }} wrap>
         <Button type="primary" onClick={openCreate}>
           + 新建自定义策略
         </Button>
+        {isGold && (
+          <>
+            <Button loading={importing} onClick={() => importFromGate(false)}>
+              从 Gate 导入模板
+            </Button>
+            <Button loading={importing} onClick={() => importFromGate(true)}>
+              同步 Gate 参数
+            </Button>
+          </>
+        )}
         <Button onClick={() => reload()}>刷新</Button>
       </Space>
+      {isGold && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="黄金通道：从 Gate 导入的是本地策略副本，启停只影响本通道，不会改动 Gate 的 RUNNING。"
+        />
+      )}
       <Table
         rowKey="id"
         dataSource={rows}
@@ -191,14 +239,27 @@ export default function StrategyManager() {
           },
           { title: "交易对", dataIndex: "symbol" },
           { title: "周期", dataIndex: "timeframe" },
+          ...(isGold
+            ? [
+                {
+                  title: "来源",
+                  render: (_: any, row: any) =>
+                    row.source_venue === "gate" ? (
+                      <Tag color="blue">Gate #{row.source_strategy_id}</Tag>
+                    ) : (
+                      <Tag>本地</Tag>
+                    ),
+                },
+              ]
+            : []),
           {
             title: "AI",
             dataIndex: "enable_ai_filter",
-            render: (v) => (v ? <Tag color="blue">ON</Tag> : <Tag>OFF</Tag>),
+            render: (v: boolean) => (v ? <Tag color="blue">ON</Tag> : <Tag>OFF</Tag>),
           },
           {
             title: "回测指标",
-            render: (_, row) => {
+            render: (_: any, row: any) => {
               const m = row.latest_metric;
               if (!m) return <Tag>无</Tag>;
               return (
@@ -225,75 +286,83 @@ export default function StrategyManager() {
           },
           {
             title: "操作",
-            render: (_, row) => (
+            render: (_: any, row: any) => (
               <Space wrap>
-                <Button
-                  size="small"
-                  onClick={async () => {
-                    const r = await runOnce(row.id);
-                    message.loading({ content: `试运行 ${r.run_id}`, key: r.run_id, duration: 0 });
-                    for (let i = 0; i < 20; i++) {
-                      await new Promise((res) => setTimeout(res, 500));
-                      const st = await getRun(r.run_id);
-                      if (["SUCCEEDED", "FAILED", "CANCELED"].includes(st.status)) {
-                        message.success({ content: `试运行完成：${st.status}`, key: r.run_id });
-                        return;
-                      }
-                    }
-                    message.info({ content: "试运行仍在进行，可稍后在审计日志查看", key: r.run_id });
-                  }}
-                >
-                  试运行
-                </Button>
-                <Button
-                  size="small"
-                  onClick={async () => {
-                    const key = `bt-${row.id}`;
-                    message.loading({ content: "回测中…", key, duration: 0 });
-                    try {
-                      const res = await runBacktest(row.id, { persist: true });
-                      if (!res.ok) throw new Error(res.message || "backtest failed");
-                      const gate = res.data?.launch_gate;
-                      const pf = res.data?.test?.metrics?.profit_factor;
-                      message.success({
-                        content: `回测完成 PF=${pf} 上线门槛=${gate?.ok ? "通过" : "未过"}`,
-                        key,
-                      });
-                      await reload();
-                    } catch (e: any) {
-                      message.error({ content: e.message || "回测失败", key });
-                    }
-                  }}
-                >
-                  回测
-                </Button>
-                <Button
-                  size="small"
-                  onClick={async () => {
-                    const key = `btn-${row.id}`;
-                    message.loading({ content: "事件窗对比回测中（三模式，约十余秒）…", key, duration: 0 });
-                    try {
-                      const res = await runBacktest(row.id, { persist: true, news_compare: true });
-                      if (!res.ok) throw new Error(res.message || "backtest failed");
-                      message.success({ content: "对比完成", key });
-                      setCmp({ name: row.name, data: res.data?.news_compare });
-                      await reload();
-                    } catch (e: any) {
-                      message.error({ content: e.message || "对比失败", key });
-                    }
-                  }}
-                >
-                  事件窗对比
-                </Button>
-                <Button
-                  size="small"
-                  onClick={async () => {
-                    const metrics = await getStrategyMetrics(row.id);
-                    message.info(`历史指标 ${metrics?.length || 0} 条（见最新列）`);
-                  }}
-                >
-                  指标
-                </Button>
+                {!isGold && (
+                  <>
+                    <Button
+                      size="small"
+                      onClick={async () => {
+                        const r = await runOnce(row.id);
+                        message.loading({ content: `试运行 ${r.run_id}`, key: r.run_id, duration: 0 });
+                        for (let i = 0; i < 20; i++) {
+                          await new Promise((res) => setTimeout(res, 500));
+                          const st = await getRun(r.run_id);
+                          if (["SUCCEEDED", "FAILED", "CANCELED"].includes(st.status)) {
+                            message.success({ content: `试运行完成：${st.status}`, key: r.run_id });
+                            return;
+                          }
+                        }
+                        message.info({ content: "试运行仍在进行，可稍后在审计日志查看", key: r.run_id });
+                      }}
+                    >
+                      试运行
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={async () => {
+                        const key = `bt-${row.id}`;
+                        message.loading({ content: "回测中…", key, duration: 0 });
+                        try {
+                          const res = await runBacktest(row.id, { persist: true });
+                          if (!res.ok) throw new Error(res.message || "backtest failed");
+                          const gate = res.data?.launch_gate;
+                          const pf = res.data?.test?.metrics?.profit_factor;
+                          message.success({
+                            content: `回测完成 PF=${pf} 上线门槛=${gate?.ok ? "通过" : "未过"}`,
+                            key,
+                          });
+                          await reload();
+                        } catch (e: any) {
+                          message.error({ content: e.message || "回测失败", key });
+                        }
+                      }}
+                    >
+                      回测
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={async () => {
+                        const key = `btn-${row.id}`;
+                        message.loading({
+                          content: "事件窗对比回测中（三模式，约十余秒）…",
+                          key,
+                          duration: 0,
+                        });
+                        try {
+                          const res = await runBacktest(row.id, { persist: true, news_compare: true });
+                          if (!res.ok) throw new Error(res.message || "backtest failed");
+                          message.success({ content: "对比完成", key });
+                          setCmp({ name: row.name, data: res.data?.news_compare });
+                          await reload();
+                        } catch (e: any) {
+                          message.error({ content: e.message || "对比失败", key });
+                        }
+                      }}
+                    >
+                      事件窗对比
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={async () => {
+                        const metrics = await getStrategyMetrics(row.id);
+                        message.info(`历史指标 ${metrics?.length || 0} 条（见最新列）`);
+                      }}
+                    >
+                      指标
+                    </Button>
+                  </>
+                )}
                 <Button size="small" onClick={() => openEdit(row)}>
                   编辑
                 </Button>
@@ -349,7 +418,7 @@ export default function StrategyManager() {
           style={{ marginBottom: 16 }}
           items={[{ title: "基础" }, { title: "参数" }, { title: "AI/风控" }]}
         />
-        <Form form={form} layout="vertical" initialValues={emptyForm}>
+        <Form form={form} layout="vertical" initialValues={emptyFormForVenue()}>
           {step === 0 && (
             <>
               <Form.Item name="name" label="名称" rules={[{ required: true }]}>
@@ -359,10 +428,20 @@ export default function StrategyManager() {
                 <Select options={STRATEGY_TYPE_OPTIONS} />
               </Form.Item>
               <Form.Item name="market_type" label="市场">
-                <Select options={[{ value: "futures" }, { value: "spot" }]} />
+                <Select
+                  options={
+                    isGold
+                      ? [{ value: "cfd" }, { value: "forex" }]
+                      : [{ value: "futures" }, { value: "spot" }]
+                  }
+                />
               </Form.Item>
               <Form.Item name="symbol" label="交易对">
-                <Select options={["BTC_USDT", "ETH_USDT", "SOL_USDT"].map((v) => ({ value: v }))} />
+                <Select
+                  options={(isGold ? ["XAUUSD", "XAGUSD", "EURUSD"] : ["BTC_USDT", "ETH_USDT", "SOL_USDT"]).map(
+                    (v) => ({ value: v }),
+                  )}
+                />
               </Form.Item>
               <Form.Item name="timeframe" label="周期">
                 <Select options={["5m", "15m", "1h", "4h"].map((v) => ({ value: v }))} />

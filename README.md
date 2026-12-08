@@ -13,19 +13,27 @@
 ## 一键启动
 
 ```powershell
-# 终端 1
-.\start-backend.ps1
-
-# 终端 2
-.\start-frontend.ps1
+.\start-all.ps1                 # 默认后台启动，不弹多余命令行窗口
+.\stop-all.ps1                  # 停止全部
+# .\start-all.ps1 -NoGold
+# .\start-all.ps1 -SkipInstall
+# .\start-all.ps1 -Force         # 先杀端口再启
+# .\start-all.ps1 -ShowWindows   # 调试：每个服务单独开窗口
 ```
 
-- 前端：http://127.0.0.1:5173
-- 后端健康：http://127.0.0.1:8000/health/ready
-- 可观测性：`/api/metrics/*`
+默认无控制台窗口；日志在 `.run\logs\`。单独调试仍可用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1`。
+
+- 前端：http://127.0.0.1:5173（顶栏切换 **Gate / 黄金**）
+- Gate 健康：http://127.0.0.1:8000/health/ready
+- 黄金健康：http://127.0.0.1:8001/health/ready
+- 可观测性：`/api/metrics/*`（Gate）
 - 单实例锁：`%LOCALAPPDATA%\gate-ai-trader\instance.lock`
 - Watchdog 心跳：`%LOCALAPPDATA%\gate-ai-trader\watchdog.heartbeat`
-- SQLite：`backend/data/gate_ai_trader.db`（WAL）
+- SQLite：`backend/data/gate_ai_trader.db`（Gate）· `gold-backend/data/gold_trader.db`（黄金）
+
+### 黄金通道（v0.1）
+
+共用同一前端；后端独立。黄金侧可从 Gate `GET /api/strategies` **导入策略模板**到本地副本，启停互不影响。MT5 连接探测已接；行情/全量下单后续迭代。
 
 ### 外部 Watchdog（可选）
 

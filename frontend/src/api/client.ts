@@ -1,9 +1,29 @@
-import axios from "axios";
+import axios, { type AxiosInstance } from "axios";
 
-export const api = axios.create({
-  baseURL: "/",
-  timeout: 30000,
-});
+export type Venue = "gate" | "gold";
+
+let _venue: Venue = "gate";
+let _client: AxiosInstance = axios.create({ baseURL: "/", timeout: 30000 });
+
+export function getVenue(): Venue {
+  return _venue;
+}
+
+/** Switch API base: Gate → `/` (proxy :8000), Gold → `/gold-api` (proxy :8001). */
+export function setApiVenue(venue: Venue) {
+  _venue = venue;
+  _client = axios.create({
+    baseURL: venue === "gold" ? "/gold-api" : "/",
+    timeout: 30000,
+  });
+}
+
+export const api = {
+  get: (...args: Parameters<AxiosInstance["get"]>) => _client.get(...args),
+  post: (...args: Parameters<AxiosInstance["post"]>) => _client.post(...args),
+  put: (...args: Parameters<AxiosInstance["put"]>) => _client.put(...args),
+  delete: (...args: Parameters<AxiosInstance["delete"]>) => _client.delete(...args),
+};
 
 export async function getOverview() {
   const { data } = await api.get("/api/trading/overview");
@@ -70,6 +90,16 @@ export async function toggleStrategy(id: number) {
   return data.data;
 }
 
+export async function importStrategiesFromGate(body: Record<string, unknown> = {}) {
+  const { data } = await api.post("/api/strategies/import-from-gate", body);
+  return data;
+}
+
+export async function listGateTemplates() {
+  const { data } = await api.get("/api/strategies/gate-templates");
+  return data.data as any[];
+}
+
 export async function runOnce(id: number) {
   const { data } = await api.post(`/api/strategies/${id}/run-once`);
   return data.data;
@@ -97,6 +127,11 @@ export async function testOpenAI() {
 
 export async function testGate() {
   const { data } = await api.post("/api/settings/test-gate");
+  return data;
+}
+
+export async function testMt5() {
+  const { data } = await api.post("/api/settings/test-mt5");
   return data;
 }
 

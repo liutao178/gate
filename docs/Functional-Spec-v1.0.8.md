@@ -100,7 +100,7 @@
 
 ### 2.2 切换约束（`PUT /api/settings`）
 
-- ✅ `TESTNET` / `LIVE` **必须** `mock_market=false`，否则 400（拒绝"仿真行情下真实写"）。
+- ✅ `TESTNET` / `LIVE` 保存时**自动强制** `mock_market=false`（不再因 mock 仍开着而 400；前端开关同步禁用）。
 - ✅ 切 `LIVE` 必须传 `confirm_live="CONFIRM LIVE"`，并立即做一次签名健康检查（含时钟偏移、合约账户只读），不通过则回滚模式。
 - ✅ 切 `TESTNET` 同样做健康检查，不通过则回滚。
 - ✅ `GRID_DYNAMIC` 策略在 LIVE 下**禁止创建与启动**。

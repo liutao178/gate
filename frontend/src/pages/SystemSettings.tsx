@@ -1,6 +1,15 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Form, Input, InputNumber, Select, Space, Switch, Tag, Typography, message } from "antd";
-import { getAutoSizeChecklist, getSettings, probeAutoSize, putSettings, testGate, testOpenAI } from "../api/client";
+import { Button, Card, Form, Input, InputNumber, Select, Space, Switch, Tabs, Tag, Typography, message } from "antd";
+import {
+  getAutoSizeChecklist,
+  getSettings,
+  probeAutoSize,
+  putSettings,
+  testGate,
+  testMt5,
+  testOpenAI,
+} from "../api/client";
+import { useVenue } from "../venue/VenueContext";
 
 const PROVIDER_PRESETS: Record<string, { base_url: string; model: string }> = {
   openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -8,6 +17,7 @@ const PROVIDER_PRESETS: Record<string, { base_url: string; model: string }> = {
 };
 
 export default function SystemSettings() {
+  const { venue } = useVenue();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [info, setInfo] = useState<Record<string, any>>({});
@@ -27,6 +37,14 @@ export default function SystemSettings() {
   const load = async () => {
     const s = await getSettings();
     setInfo(s);
+    if (venue === "gold") {
+      form.setFieldsValue({
+        ...s,
+        mt5_password: "",
+        symbol_map_json_text: JSON.stringify(s.symbol_map_json || {}, null, 2),
+      });
+      return;
+    }
     form.setFieldsValue({
       ...s,
       openai_api_key: "",
@@ -40,31 +58,48 @@ export default function SystemSettings() {
 
   useEffect(() => {
     load().catch(console.error);
-  }, []);
+  }, [venue]);
 
   const save = async () => {
     const values = await form.validateFields();
     const body: Record<string, unknown> = { ...values };
-    delete body.openai_api_key_configured;
-    delete body.openai_api_key_mask;
-    delete body.gate_testnet_configured;
-    delete body.gate_live_configured;
-    for (const k of Object.keys(body)) if (k.endsWith("_mask")) delete body[k];
-    delete body.gate_status;
-    delete body.ai_calls_used_today;
-    delete body.ai_tokens_used_today;
-    delete body.ai_cost_used_today_usd;
-    delete body.boot_stage;
-    delete body.bind_host;
-    for (const k of [
-      "openai_api_key",
-      "gate_testnet_api_key",
-      "gate_testnet_api_secret",
-      "gate_live_api_key",
-      "gate_live_api_secret",
-      "confirm_live",
-    ]) {
-      if (!body[k]) delete body[k];
+    if (venue === "gold") {
+      delete body.mt5_password_configured;
+      delete body.mt5_password_mask;
+      delete body.mt5_status;
+      delete body.venue;
+      if (typeof body.symbol_map_json_text === "string") {
+        try {
+          body.symbol_map_json = JSON.parse(body.symbol_map_json_text || "{}");
+        } catch {
+          message.error("品种映射 JSON 无效");
+          return;
+        }
+        delete body.symbol_map_json_text;
+      }
+      if (!body.mt5_password) delete body.mt5_password;
+    } else {
+      delete body.openai_api_key_configured;
+      delete body.openai_api_key_mask;
+      delete body.gate_testnet_configured;
+      delete body.gate_live_configured;
+      for (const k of Object.keys(body)) if (k.endsWith("_mask")) delete body[k];
+      delete body.gate_status;
+      delete body.ai_calls_used_today;
+      delete body.ai_tokens_used_today;
+      delete body.ai_cost_used_today_usd;
+      delete body.boot_stage;
+      delete body.bind_host;
+      for (const k of [
+        "openai_api_key",
+        "gate_testnet_api_key",
+        "gate_testnet_api_secret",
+        "gate_live_api_key",
+        "gate_live_api_secret",
+        "confirm_live",
+      ]) {
+        if (!body[k]) delete body[k];
+      }
     }
     setLoading(true);
     try {
@@ -79,6 +114,73 @@ export default function SystemSettings() {
     }
   };
 
+  if (venue === "gold") {
+    return (
+      <div className="page-wrap">
+        <Typography.Paragraph type="secondary">
+          黄金通道设置：独立于 Gate。策略从 Gate 导入后在本通道启停；MT5 下单链路后续接入。
+        </Typography.Paragraph>
+        <Form form={form} layout="vertical" onFinish={save}>
+          <Card title="执行与导入" style={{ marginBottom: 12 }}>
+            <Form.Item name="execution_mode" label="执行模式">
+              <Select options={["DRY_RUN", "LIVE"].map((v) => ({ value: v }))} />
+            </Form.Item>
+            <Form.Item name="default_symbol" label="默认品种">
+              <Input placeholder="XAUUSD" />
+            </Form.Item>
+            <Form.Item name="gate_api_base" label="Gate API 地址（导入模板用）">
+              <Input placeholder="http://127.0.0.1:8000" />
+            </Form.Item>
+            <Form.Item
+              name="symbol_map_json_text"
+              label="品种映射 JSON（Gate 符号 → MT5 符号）"
+              extra='例如 {"BTC_USDT":"XAUUSD"}；导入时可强制全部写成 XAUUSD'
+            >
+              <Input.TextArea rows={5} />
+            </Form.Item>
+          </Card>
+          <Card title="MT5 连接" style={{ marginBottom: 12 }}>
+            <Space style={{ marginBottom: 8 }}>
+              <Tag color={info.mt5_status === "VERIFIED" ? "green" : "orange"}>
+                状态 {info.mt5_status || "UNVERIFIED"}
+              </Tag>
+              {keyStatus(info.mt5_password_mask)}
+            </Space>
+            <Form.Item name="mt5_terminal_path" label="终端路径（可选）">
+              <Input placeholder="C:\\Program Files\\MetaTrader 5\\terminal64.exe" />
+            </Form.Item>
+            <Form.Item name="mt5_login" label="账号">
+              <InputNumber style={{ width: "100%" }} />
+            </Form.Item>
+            <Form.Item name="mt5_password" label="交易密码">
+              <Input.Password placeholder="留空表示不修改" />
+            </Form.Item>
+            <Form.Item name="mt5_server" label="服务器">
+              <Input placeholder="DLSMarkets-Live / DLSMarkets-Live2" />
+            </Form.Item>
+            <Button
+              onClick={async () => {
+                try {
+                  const res = await testMt5();
+                  if (!res.ok) throw new Error(res.message || "MT5 探测失败");
+                  message.success(res.message || "MT5 已连通");
+                  await load();
+                } catch (e: any) {
+                  message.error(e?.response?.data?.detail || e.message || "MT5 探测失败");
+                }
+              }}
+            >
+              测试 MT5
+            </Button>
+          </Card>
+          <Button type="primary" htmlType="submit" loading={loading}>
+            保存
+          </Button>
+        </Form>
+      </div>
+    );
+  }
+
   return (
     <div className="page-wrap">
       <Typography.Paragraph type="secondary">
@@ -87,10 +189,33 @@ export default function SystemSettings() {
       <Form form={form} layout="vertical" onFinish={save}>
         <Card title="交易模式与行情源" style={{ marginBottom: 12 }}>
           <Form.Item name="execution_mode" label="执行模式">
-            <Select options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v }))} />
+            <Select
+              options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v }))}
+              onChange={(mode) => {
+                if (mode === "TESTNET" || mode === "LIVE") {
+                  form.setFieldValue("mock_market", false);
+                }
+              }}
+            />
           </Form.Item>
-          <Form.Item name="mock_market" label="Mock 仿真行情" valuePropName="checked">
-            <Switch />
+          <Form.Item
+            noStyle
+            shouldUpdate={(prev, cur) => prev.execution_mode !== cur.execution_mode}
+          >
+            {() => {
+              const mode = form.getFieldValue("execution_mode");
+              const locked = mode === "TESTNET" || mode === "LIVE";
+              return (
+                <Form.Item
+                  name="mock_market"
+                  label="Mock 仿真行情"
+                  valuePropName="checked"
+                  extra={locked ? "Testnet/Live 自动关闭，仅 Dry-Run 可用" : undefined}
+                >
+                  <Switch disabled={locked} />
+                </Form.Item>
+              );
+            }}
           </Form.Item>
           <Form.Item name="confirm_live" label="切 Live 确认（输入 CONFIRM LIVE）">
             <Input placeholder="CONFIRM LIVE" />
@@ -259,105 +384,131 @@ export default function SystemSettings() {
           </Space>
         </Card>
 
-        <Card title="AI 供应商与 Gate 连接" style={{ marginBottom: 12 }}>
-          <Form.Item name="ai_provider" label="AI 供应商">
-            <Select
-              options={[
-                { value: "openai", label: "OpenAI" },
-                { value: "deepseek", label: "DeepSeek" },
-              ]}
-              onChange={(v) => {
-                const preset = PROVIDER_PRESETS[v];
-                if (preset) {
-                  form.setFieldsValue({ openai_base_url: preset.base_url, openai_model: preset.model });
-                }
-              }}
-            />
-          </Form.Item>
-          <Form.Item name="openai_api_key" label="AI API Key" extra={keyStatus(info.openai_api_key_mask)}>
-            <Input.Password />
-          </Form.Item>
-          <Form.Item name="openai_base_url" label="Base URL">
-            <Input />
-          </Form.Item>
-          <Form.Item name="openai_model" label="模型名">
-            <Input />
-          </Form.Item>
-          <Space style={{ marginBottom: 16 }}>
-            <Button
-              onClick={async () => {
-                const res = await testOpenAI();
-                if (res.ok) message.success(`AI OK ${res.data.provider}/${res.data.model} ${res.data.latency_ms}ms`);
-                else message.error(res.data?.error || res.message || "AI 测试失败");
-              }}
-            >
-              测试 AI 连通性
-            </Button>
-          </Space>
-
-          <Form.Item name="gate_testnet_base_url" label="Gate Testnet Base URL">
-            <Input />
-          </Form.Item>
-          <Form.Item name="gate_live_base_url" label="Gate Live Base URL">
-            <Input />
-          </Form.Item>
-          <Form.Item
-            name="gate_testnet_api_key"
-            label="Testnet API Key"
-            extra={
-              <>
-                {keyStatus(info.gate_testnet_api_key_mask)}
-                <div>
-                  <Typography.Text type="secondary">
-                    使用 Gate「模拟交易」专用 Key，Base URL 为 https://api-testnet.gateapi.io/api/v4；实盘 Key 会报 INVALID_KEY。
-                  </Typography.Text>
-                </div>
-              </>
-            }
-          >
-            <Input.Password />
-          </Form.Item>
-          <Form.Item name="gate_testnet_api_secret" label="Testnet API Secret" extra={keyStatus(info.gate_testnet_api_secret_mask)}>
-            <Input.Password />
-          </Form.Item>
-          <Form.Item name="gate_live_api_key" label="Live API Key" extra={keyStatus(info.gate_live_api_key_mask)}>
-            <Input.Password />
-          </Form.Item>
-          <Form.Item name="gate_live_api_secret" label="Live API Secret" extra={keyStatus(info.gate_live_api_secret_mask)}>
-            <Input.Password />
-          </Form.Item>
-          <Button
-            onClick={async () => {
-              const res = await testGate();
-              const probes = res.data?.credential_probes || {};
-              const tn = probes.TESTNET;
-              const lv = probes.LIVE;
-              const parts: string[] = [`模式 ${res.data?.status || "?"}`];
-              if (tn?.configured) {
-                parts.push(tn.ok ? `Testnet OK` : `Testnet 失败: ${tn.error || "unknown"}`);
-              } else {
-                parts.push("Testnet 未配置");
-              }
-              if (lv?.configured) {
-                parts.push(lv.ok ? `Live OK` : `Live 失败: ${lv.error || "unknown"}`);
-              } else {
-                parts.push("Live 未配置");
-              }
-              if (tn?.hint) parts.push(tn.hint);
-              const text = parts.join(" · ");
-              if (res.ok && (!tn?.configured || tn.ok) && (!lv?.configured || lv.ok)) {
-                message.success(text);
-              } else {
-                message.warning(text || res.data?.error || res.message || "Gate 未通过");
-              }
-              console.log("Gate credential probes", probes);
-            }}
-          >
-            测试 Gate 连通性（含 Testnet/Live Key）
-          </Button>
-          <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
-            Live Key 创建建议：只勾选合约交易、关闭提现、绑定 IP 白名单。即使当前是 DRY_RUN，上方按钮也会真实探测已保存的 Testnet/Live Key（只读 GET）。
-          </Typography.Paragraph>
+        <Card title="连接配置" style={{ marginBottom: 12 }}>
+          <Tabs
+            items={[
+              {
+                key: "ai",
+                label: "AI 供应商",
+                children: (
+                  <>
+                    <Form.Item name="ai_provider" label="AI 供应商">
+                      <Select
+                        options={[
+                          { value: "openai", label: "OpenAI" },
+                          { value: "deepseek", label: "DeepSeek" },
+                        ]}
+                        onChange={(v) => {
+                          const preset = PROVIDER_PRESETS[v];
+                          if (preset) {
+                            form.setFieldsValue({ openai_base_url: preset.base_url, openai_model: preset.model });
+                          }
+                        }}
+                      />
+                    </Form.Item>
+                    <Form.Item name="openai_api_key" label="AI API Key" extra={keyStatus(info.openai_api_key_mask)}>
+                      <Input.Password />
+                    </Form.Item>
+                    <Form.Item name="openai_base_url" label="Base URL">
+                      <Input />
+                    </Form.Item>
+                    <Form.Item name="openai_model" label="模型名">
+                      <Input />
+                    </Form.Item>
+                    <Button
+                      onClick={async () => {
+                        const res = await testOpenAI();
+                        if (res.ok) message.success(`AI OK ${res.data.provider}/${res.data.model} ${res.data.latency_ms}ms`);
+                        else message.error(res.data?.error || res.message || "AI 测试失败");
+                      }}
+                    >
+                      测试 AI 连通性
+                    </Button>
+                  </>
+                ),
+              },
+              {
+                key: "gate",
+                label: "Gate 连接",
+                children: (
+                  <>
+                    <Form.Item name="gate_testnet_base_url" label="Gate Testnet Base URL">
+                      <Input />
+                    </Form.Item>
+                    <Form.Item name="gate_live_base_url" label="Gate Live Base URL">
+                      <Input />
+                    </Form.Item>
+                    <Form.Item
+                      name="gate_testnet_api_key"
+                      label="Testnet API Key"
+                      extra={
+                        <>
+                          {keyStatus(info.gate_testnet_api_key_mask)}
+                          <div>
+                            <Typography.Text type="secondary">
+                              使用 Gate「模拟交易」专用 Key，Base URL 为 https://api-testnet.gateapi.io/api/v4；实盘 Key 会报 INVALID_KEY。
+                            </Typography.Text>
+                          </div>
+                        </>
+                      }
+                    >
+                      <Input.Password />
+                    </Form.Item>
+                    <Form.Item
+                      name="gate_testnet_api_secret"
+                      label="Testnet API Secret"
+                      extra={keyStatus(info.gate_testnet_api_secret_mask)}
+                    >
+                      <Input.Password />
+                    </Form.Item>
+                    <Form.Item name="gate_live_api_key" label="Live API Key" extra={keyStatus(info.gate_live_api_key_mask)}>
+                      <Input.Password />
+                    </Form.Item>
+                    <Form.Item
+                      name="gate_live_api_secret"
+                      label="Live API Secret"
+                      extra={keyStatus(info.gate_live_api_secret_mask)}
+                    >
+                      <Input.Password />
+                    </Form.Item>
+                    <Button
+                      onClick={async () => {
+                        const res = await testGate();
+                        const probes = res.data?.credential_probes || {};
+                        const tn = probes.TESTNET;
+                        const lv = probes.LIVE;
+                        const parts: string[] = [`模式 ${res.data?.status || "?"}`];
+                        if (tn?.configured) {
+                          parts.push(tn.ok ? `Testnet OK` : `Testnet 失败: ${tn.error || "unknown"}`);
+                        } else {
+                          parts.push("Testnet 未配置");
+                        }
+                        if (lv?.configured) {
+                          parts.push(lv.ok ? `Live OK` : `Live 失败: ${lv.error || "unknown"}`);
+                        } else {
+                          parts.push("Live 未配置");
+                        }
+                        if (tn?.hint) parts.push(tn.hint);
+                        const text = parts.join(" · ");
+                        if (res.ok && (!tn?.configured || tn.ok) && (!lv?.configured || lv.ok)) {
+                          message.success(text);
+                        } else {
+                          message.warning(text || res.data?.error || res.message || "Gate 未通过");
+                        }
+                        console.log("Gate credential probes", probes);
+                      }}
+                    >
+                      测试 Gate 连通性（含 Testnet/Live Key）
+                    </Button>
+                    <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0 }}>
+                      Live Key 创建建议：只勾选合约交易、关闭提现、绑定 IP 白名单。即使当前是 DRY_RUN，上方按钮也会真实探测已保存的
+                      Testnet/Live Key（只读 GET）。
+                    </Typography.Paragraph>
+                  </>
+                ),
+              },
+            ]}
+          />
         </Card>
 
         <Card title="告警配置" style={{ marginBottom: 12 }}>

@@ -184,12 +184,9 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
             )
 
     next_mode = data.get("execution_mode", row.execution_mode)
-    next_mock = data.get("mock_market", row.mock_market)
-    if next_mode in {"TESTNET", "LIVE"} and next_mock:
-        raise HTTPException(
-            status_code=400,
-            detail="TESTNET/LIVE requires mock_market=false (refuse mock writes)",
-        )
+    # Testnet/Live always use real Gate market data; force mock off instead of 400.
+    if next_mode in {"TESTNET", "LIVE"}:
+        data["mock_market"] = False
 
     if data.get("execution_mode") == "LIVE":
         if body.confirm_live != "CONFIRM LIVE":

@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Card, Col, Progress, Row, Select, Space, Table, Tag, Timeline, Typography, Button, message } from "antd";
+import { Card, Col, Progress, Row, Select, Space, Table, Tag, Timeline, Typography, Button, message, Alert } from "antd";
 import { createChart, type IChartApi } from "lightweight-charts";
 import { closePosition, getKlines, getOverview } from "../api/client";
+import { useVenue } from "../venue/VenueContext";
 
 export default function Dashboard() {
+  const { venue } = useVenue();
+  const isGold = venue === "gold";
   const [overview, setOverview] = useState<any>(null);
-  const [symbol, setSymbol] = useState("BTC_USDT");
+  const [symbol, setSymbol] = useState(isGold ? "XAUUSD" : "BTC_USDT");
   const chartRef = useRef<HTMLDivElement>(null);
   const chartApi = useRef<IChartApi | null>(null);
   const seriesRef = useRef<any>(null);
@@ -16,10 +19,15 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
+    setSymbol(venue === "gold" ? "XAUUSD" : "BTC_USDT");
+    setOverview(null);
+  }, [venue]);
+
+  useEffect(() => {
     load().catch(console.error);
     const t = setInterval(() => load().catch(console.error), (overview?.poll_interval_seconds || 5) * 1000);
     return () => clearInterval(t);
-  }, [overview?.poll_interval_seconds]);
+  }, [overview?.poll_interval_seconds, venue]);
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -48,15 +56,26 @@ export default function Dashboard() {
 
   return (
     <div className="page-wrap">
+      {isGold && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={overview?.note || "黄金通道：策略管理已可用，MT5 行情与下单待接入"}
+        />
+      )}
       <div className="metric-grid">
         <Card size="small" title="账户权益 / 今日盈亏">
           <Typography.Title level={4} style={{ margin: 0 }}>
-            {overview?.account_equity_usdt ?? "-"} USDT
+            {overview?.account_equity_usdt ?? overview?.equity ?? "-"}{" "}
+            {isGold ? "" : "USDT"}
           </Typography.Title>
           <div>今日盈亏：{overview?.today_pnl ?? "0"}</div>
         </Card>
         <Card size="small" title="策略">
-          运行中 {overview?.running_strategies ?? 0} / {overview?.total_strategies ?? 0}
+          运行中{" "}
+          {overview?.running_strategies ?? overview?.strategy_counts?.running ?? 0} /{" "}
+          {overview?.total_strategies ?? overview?.strategy_counts?.total ?? 0}
         </Card>
         <Card size="small" title="今日触发 / 拦截">
           {overview?.today_triggers ?? 0} / {overview?.today_intercepts ?? 0}
@@ -77,7 +96,9 @@ export default function Dashboard() {
                   value={symbol}
                   style={{ width: 140 }}
                   onChange={setSymbol}
-                  options={["BTC_USDT", "ETH_USDT", "SOL_USDT"].map((s) => ({ value: s, label: s }))}
+                  options={(isGold ? ["XAUUSD", "XAGUSD", "EURUSD"] : ["BTC_USDT", "ETH_USDT", "SOL_USDT"]).map(
+                    (s) => ({ value: s, label: s }),
+                  )}
                 />
               </Space>
             }

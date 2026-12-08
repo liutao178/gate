@@ -2,7 +2,12 @@ backend/.venv/
 backend/data/
 backend/**/__pycache__/
 backend/.env
+gold-backend/.venv/
+gold-backend/data/
+gold-backend/**/__pycache__/
+gold-backend/.env
 frontend/node_modules/
 frontend/dist/
+.run/
 *.pyc
 .DS_Store

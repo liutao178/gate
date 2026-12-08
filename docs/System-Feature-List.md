@@ -100,7 +100,7 @@
 
 ### 2.2 切换约束
 
-- ✅ `TESTNET`/`LIVE` 必须 `mock_market=false`，否则 400。
+- ✅ `TESTNET`/`LIVE` 保存时自动强制 `mock_market=false`（前端开关同步禁用）。
 - ✅ 切 `LIVE` 必须带 `confirm_live="CONFIRM LIVE"` 并立即做签名健康检查（时钟偏移、合约账户只读），不通过则回滚模式；切 `TESTNET` 同样健康检查。
 - ✅ `GRID_DYNAMIC` 策略在 LIVE 下禁止创建与启动。
 - ✅ 切 LIVE 写审计 `CONFIRM_LIVE`；切换执行模式 / 手改权益时自动重置回撤峰值。
