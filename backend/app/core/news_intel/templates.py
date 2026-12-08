@@ -4,42 +4,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 
-def _next_weekday(after: datetime, weekday: int) -> datetime:
-    """weekday: Mon=0 ... Sun=6"""
-    days = (weekday - after.weekday()) % 7
-    if days == 0:
-        days = 7
-    return (after + timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
-
-
 def built_in_templates(now: datetime) -> list[dict[str, Any]]:
-    """Reference-only A-grade templates for next ~60 days. Overridden by CSV import."""
+    """Reference-only A-grade templates for next ~60 days. FOMC comes from fed_fomc sync."""
     out: list[dict[str, Any]] = []
-
-    # Approximate next FOMC: first Wednesday of next month-ish — reference only.
-    # Use a deterministic placeholder: next Wednesday 19:00 UTC (~03:00 CST winter).
-    decision = _next_weekday(now, 2).replace(hour=19, minute=0)
-    if decision <= now:
-        decision = decision + timedelta(days=7)
-    press = decision + timedelta(minutes=30)
-    out.append(
-        {
-            "external_id": f"tmpl-fomc-{decision.date().isoformat()}",
-            "source": "template",
-            "title": "FOMC_DAY Rate Decision + Press Conference",
-            "country": "US",
-            "category": "FED",
-            "severity": "A",
-            "scope": "ALL",
-            "symbols_json": None,
-            "decision_at": decision,
-            "press_at": press,
-            "scheduled_at": decision,
-            "timezone": "UTC",
-            "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
-            "reference_only": True,
-        }
-    )
 
     # Next NFP: first Friday of next month 13:30 UTC
     first = now.replace(day=1, hour=13, minute=30, second=0, microsecond=0)

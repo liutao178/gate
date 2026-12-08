@@ -37,6 +37,7 @@ import {
   getNewsReviewQueue,
   decideNewsReview,
 } from "../api/client";
+import { formatDateTime, formatDateTimeUtc } from "../utils/datetime";
 
 const CATEGORY_LABELS: Record<string, string> = {
   FED: "美联储",
@@ -198,7 +199,7 @@ export default function NewsIntelPage() {
               dataSource={calendar}
               pagination={{ pageSize: 8 }}
               columns={[
-                { title: "时间(UTC)", dataIndex: "scheduled_at", width: 170 },
+                { title: "时间(UTC)", dataIndex: "scheduled_at", width: 170, render: formatDateTimeUtc },
                 {
                   title: "等级",
                   dataIndex: "severity",
@@ -222,9 +223,12 @@ export default function NewsIntelPage() {
             />
           </Card>
 
-          <Card title="快讯" style={{ marginBottom: 16 }}>
-            <Space style={{ marginBottom: 12 }}>
+          <Card 
+            title="快讯" 
+            style={{ marginBottom: 16 }}
+            extra={(
               <Button
+                type="primary"
                 onClick={async () => {
                   const title = prompt("粘贴快讯标题");
                   if (!title) return;
@@ -239,25 +243,32 @@ export default function NewsIntelPage() {
               >
                 粘贴标题入库
               </Button>
-            </Space>
+            )}
+          >
             <Table
               size="small"
               rowKey="id"
               dataSource={feed}
               pagination={{ pageSize: 5 }}
               columns={[
-                { title: "时间", dataIndex: "created_at", width: 170 },
+                { title: "时间", dataIndex: "created_at", width: 170, render: formatDateTime },
                 {
+                  width: 70,
                   title: "等级",
                   dataIndex: "severity",
-                  width: 70,
                   render: (v) => <Tag color={v === "A" ? "red" : "default"}>{v}</Tag>,
                 },
-                { title: "标题", dataIndex: "title" },
+                { 
+                  title: "标题",
+                  dataIndex: "title",
+                  ellipsis: true,
+                  // width: 300,
+                  // render: (v) => <Typography.Text style={{maxWidth: 300}} ellipsis={{tooltip: true}}>{v}</Typography.Text> 
+                },
                 {
+                  width: 120,
                   title: "分类",
                   dataIndex: "category",
-                  width: 120,
                   render: (v) => categoryLabel(v),
                 },
               ]}
@@ -274,14 +285,14 @@ export default function NewsIntelPage() {
               pagination={{ pageSize: 5 }}
               locale={{ emptyText: "无待复核" }}
               columns={[
-                { title: "时间", dataIndex: "created_at", width: 170 },
+                { title: "时间", dataIndex: "created_at", width: 170, render: formatDateTime },
                 {
                   title: "等级",
                   dataIndex: "severity",
                   width: 70,
                   render: (v) => <Tag color={v === "A" ? "red" : "orange"}>{v}</Tag>,
                 },
-                { title: "标题", dataIndex: "title" },
+                { title: "标题", dataIndex: "title", ellipsis: true },
                 { title: "置信", dataIndex: "confidence", width: 80 },
                 {
                   title: "操作",
@@ -388,14 +399,14 @@ export default function NewsIntelPage() {
                 <Form.Item name="enabled" label="启用消息情报" valuePropName="checked">
                   <Switch />
                 </Form.Item>
-                <Form.Item name="jin10_enabled" label="金十快讯轮询" valuePropName="checked">
+                <Form.Item name="fed_fomc_enabled" label="Fed FOMC 日历同步" valuePropName="checked">
                   <Switch />
                 </Form.Item>
-                <Form.Item name="jin10_important_only" label="仅重要快讯" valuePropName="checked">
+                <Form.Item name="fed_rss_enabled" label="Fed 货币政策 RSS" valuePropName="checked">
                   <Switch />
                 </Form.Item>
-                <Form.Item name="news_poll_sec" label="快讯轮询间隔(秒)">
-                  <InputNumber min={10} max={600} style={{ width: "100%" }} />
+                <Form.Item name="news_poll_sec" label="RSS 轮询间隔(秒)">
+                  <InputNumber min={60} style={{ width: "100%" }} />
                 </Form.Item>
                 <Form.Item name="enforce_risk" label="强制风控" valuePropName="checked">
                   <Switch />

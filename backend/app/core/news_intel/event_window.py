@@ -75,6 +75,7 @@ class EventWindowManager:
             await session.scalars(
                 select(NiCalendarEvent).where(
                     NiCalendarEvent.disabled.is_(False),
+                    NiCalendarEvent.reference_only.is_(False),
                     NiCalendarEvent.scheduled_at >= now - timedelta(days=1),
                     NiCalendarEvent.scheduled_at <= horizon,
                 )

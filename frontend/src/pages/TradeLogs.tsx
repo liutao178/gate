@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Button, Modal, Table, Tabs, Tag } from "antd";
+import { Button, Modal, Table, Tabs, Tag, Typography } from "antd";
 import { getAlerts, getAuditLogs, getOrders, getReconcileRuns } from "../api/client";
+import { formatDateTime } from "../utils/datetime";
 
 export default function TradeLogs() {
   const [orders, setOrders] = useState<any[]>([]);
@@ -48,7 +49,7 @@ export default function TradeLogs() {
                   { title: "TIF", dataIndex: "time_in_force" },
                   { title: "模式", dataIndex: "execution_mode" },
                   { title: "限流重试", dataIndex: "rate_limit_retry_count" },
-                  { title: "时间", dataIndex: "created_at" },
+                  { title: "时间", dataIndex: "created_at", render: formatDateTime },
                 ]}
               />
             ),
@@ -61,7 +62,7 @@ export default function TradeLogs() {
                 rowKey="id"
                 dataSource={audits}
                 columns={[
-                  { title: "时间", dataIndex: "created_at" },
+                  { title: "时间", dataIndex: "created_at", render: formatDateTime },
                   { title: "币种", dataIndex: "symbol" },
                   {
                     title: "最终动作",
@@ -103,7 +104,7 @@ export default function TradeLogs() {
                   },
                   { title: "漂移数", dataIndex: "drift_count" },
                   { title: "摘要", dataIndex: "summary" },
-                  { title: "时间", dataIndex: "created_at" },
+                  { title: "时间", dataIndex: "created_at", render: formatDateTime },
                 ]}
               />
             ),
@@ -119,10 +120,11 @@ export default function TradeLogs() {
                   { title: "级别", dataIndex: "level", render: (v) => <Tag color={v === "P0" ? "red" : "orange"}>{v}</Tag> },
                   { title: "事件", dataIndex: "event_key" },
                   { title: "标题", dataIndex: "title" },
-                  { title: "内容", dataIndex: "message" },
+                  { title: "内容", dataIndex: "message", render: (v) => <Typography.Text style={{maxWidth: 300}} ellipsis={{tooltip: true}}>{v}</Typography.Text> },
                   { title: "已投递", dataIndex: "delivered", render: (v) => (v ? "是" : "否") },
-                  { title: "时间", dataIndex: "created_at" },
+                  { title: "时间", dataIndex: "created_at", render: formatDateTime },
                 ]}
+                // scroll={{x: 'max-content'}}
               />
             ),
           },
