@@ -8,15 +8,17 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
-from app.core.news_intel.adapters import etf_flow, fedwatch
+from app.core.news_intel.adapters import etf_flow, fedwatch, jin10
 from app.core.news_intel.calendar_sync import seed_templates
+from app.core.news_intel.cooldown import open_cooldown_from_news
 from app.core.news_intel.event_window import event_window_manager
 from app.core.news_intel.settings_store import load_settings
+from app.core.news_intel.taxonomy import classify_headline
 from app.core.notifier import notifier
 from app.core.shared_bus import bus
 from app.core.time_sync import time_sync
 from app.database import SessionLocal, get_system_settings
-from app.models import NiConfirmMetric, NiNonce, NiSourceHealth, NiWindowState
+from app.models import NiConfirmMetric, NiNewsItem, NiNonce, NiSourceHealth, NiWindowState
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,8 @@ class NewsIntelRuntime:
         self._running = False
         self._last_calendar_sync = 0.0
         self._last_confirm = 0.0
+        self._last_news_poll = 0.0
+        self._jin10_seen = jin10.SeenFlashIds()
         self._calendar_ok_at: Optional[datetime] = None
         self._last_done: float = time.monotonic()  # last COMPLETED tick (health signal)
         self._unhealthy_since: Optional[float] = None
@@ -283,6 +287,7 @@ class NewsIntelRuntime:
 
             await event_window_manager.tick(session, settings, cfg, now)
             await self._maybe_daily_archive(session, cfg, now)
+            await self._maybe_jin10_flash(session, settings, cfg, now)
             await self._maybe_confirm(session, cfg, now)
             await self._update_trust(session, cfg, now)
 
@@ -305,6 +310,86 @@ class NewsIntelRuntime:
                         )
                 except Exception:
                     pass
+
+    async def _maybe_jin10_flash(self, session, settings, cfg: dict[str, Any], now: datetime) -> None:
+        """Poll Jin10 flash list: classify in-memory, discard C, A/B open COOLDOWN only."""
+        if not bool(cfg.get("jin10_enabled", True)):
+            return
+        interval = float(cfg.get("news_poll_sec") or 30)
+        if self._last_news_poll and (now.timestamp() - self._last_news_poll) < interval:
+            return
+        self._last_news_poll = now.timestamp()
+
+        try:
+            channel = int(cfg.get("jin10_channel") if cfg.get("jin10_channel") is not None else -8200)
+            flashes = await jin10.fetch_flash_list(channel=channel)
+            await self._set_health(session, "jin10", ok=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("jin10 flash poll failed: %s", exc)
+            await self._set_health(session, "jin10", ok=False, detail=str(exc)[:500])
+            metrics = bus.news_intel.setdefault("metrics", {})
+            metrics["source_failures"] = int(metrics.get("source_failures") or 0) + 1
+            await session.commit()
+            return
+
+        metrics = bus.news_intel.setdefault("metrics", {})
+        metrics["jin10_last_poll_at"] = now.isoformat()
+        metrics["jin10_last_batch"] = len(flashes)
+
+        # First successful poll only seeds dedupe — avoid replaying historical flashes.
+        if not self._jin10_seen.bootstrapped:
+            self._jin10_seen.bootstrap([f.id for f in flashes])
+            metrics["jin10_bootstrapped"] = len(flashes)
+            await session.commit()
+            logger.info("jin10 flash bootstrap marked %s ids seen", len(flashes))
+            return
+
+        important_only = bool(cfg.get("jin10_important_only", False))
+        opened = 0
+        # API returns newest-first; process oldest-first among this batch.
+        for flash in reversed(flashes):
+            if not self._jin10_seen.observe(flash.id):
+                continue
+            if flash.is_ad:
+                continue
+            if important_only and not flash.important:
+                continue
+
+            text = jin10.headline_text(flash)
+            hit = classify_headline(text)
+            if hit.severity not in {"A", "B"}:
+                continue
+
+            # Minimal row for cooldown / 24h suppress / review — no long body retention.
+            title = (flash.title or flash.content or text)[:512]
+            row = NiNewsItem(
+                source="jin10",
+                title=title,
+                body=None,
+                url=flash.url,
+                published_at=flash.time or now,
+                category=hit.category,
+                tags_json=[hit.reason],
+                severity=hit.severity,
+                confidence=hit.confidence,
+                scope=hit.scope,
+                symbols_json=hit.symbols or None,
+                raw_json={"jin10_id": flash.id, "important": flash.important},
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+
+            cd = await open_cooldown_from_news(
+                session, news=row, cfg=cfg, settings=settings, now=now
+            )
+            if cd is not None:
+                opened += 1
+
+        if opened:
+            metrics["jin10_cooldown_opened"] = int(metrics.get("jin10_cooldown_opened") or 0) + opened
+            await event_window_manager.tick(session, settings, cfg, now)
+        await session.commit()
 
     async def _maybe_confirm(self, session, cfg: dict[str, Any], now: datetime) -> None:
         interval = float(cfg.get("confirm_poll_min") or 15) * 60

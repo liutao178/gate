@@ -3,6 +3,7 @@ import {
   Button,
   Card,
   Col,
+  Drawer,
   Form,
   Input,
   InputNumber,
@@ -62,6 +63,7 @@ export default function NewsIntelPage() {
   const [settings, setSettings] = useState<any>(null);
   const [review, setReview] = useState<any[]>([]);
   const [eventOpen, setEventOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [form] = Form.useForm();
 
   const load = async () => {
@@ -156,6 +158,7 @@ export default function NewsIntelPage() {
         >
           刷新模板
         </Button>
+        <Button type="primary" onClick={() => setSettingsOpen(true)}>消息情报设置</Button>
         <Button type="primary" onClick={() => setEventOpen(true)}>
           手动创建事件
         </Button>
@@ -369,7 +372,12 @@ export default function NewsIntelPage() {
             ))}
           </Card>
 
-          <Card title="设置">
+          <Drawer
+            title="消息情报设置"
+            size={480}
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+          >
             {settings && (
               <Form
                 layout="vertical"
@@ -377,8 +385,17 @@ export default function NewsIntelPage() {
                 key={JSON.stringify(settings)}
                 onFinish={saveSettings}
               >
-                <Form.Item name="enabled" label="启用" valuePropName="checked">
+                <Form.Item name="enabled" label="启用消息情报" valuePropName="checked">
                   <Switch />
+                </Form.Item>
+                <Form.Item name="jin10_enabled" label="金十快讯轮询" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item name="jin10_important_only" label="仅重要快讯" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item name="news_poll_sec" label="快讯轮询间隔(秒)">
+                  <InputNumber min={10} max={600} style={{ width: "100%" }} />
                 </Form.Item>
                 <Form.Item name="enforce_risk" label="强制风控" valuePropName="checked">
                   <Switch />
@@ -473,7 +490,7 @@ export default function NewsIntelPage() {
                 </Button>
               </Form>
             )}
-          </Card>
+          </Drawer>
         </Col>
       </Row>
 

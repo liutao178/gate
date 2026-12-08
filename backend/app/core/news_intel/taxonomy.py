@@ -31,6 +31,12 @@ _SEC_BAD = re.compile(r"(驳回|起诉|罚款|charge[sd]?|sue[sd]?|reject)", re.
 _HACK = re.compile(r"(被盗|hack|exploit|breach|被黑)", re.I)
 _DEPEG = re.compile(r"(脱锚|depeg)", re.I)
 _QUANTUM = re.compile(r"(量子|quantum)", re.I)
+# Only Fed rate decisions and US nonfarm payrolls are treated as macro triggers.
+_FED = re.compile(
+    r"(加息|降息|利率决议|FOMC|点阵图|rate\s+hike|rate\s+cut|interest\s+rate\s+decision)",
+    re.I,
+)
+_NFP = re.compile(r"(非农|NFP|non[-\s]?farm|nonfarm\s+payrolls?)", re.I)
 _SYMBOL = re.compile(r"\b(BTC|ETH|SOL|USDT|USDC)\b", re.I)
 
 
@@ -59,6 +65,12 @@ def classify_headline(title: str, body: str = "") -> KeywordHit:
 
     if _QUANTUM.search(text):
         return KeywordHit("A", "TECH_SWAN", "medium", "ALL", symbols, "quantum")
+
+    # Fed rate decisions / US NFP flash: medium confidence — calendar remains the primary schedule source.
+    if _FED.search(text):
+        return KeywordHit("A", "FED", "medium", "ALL", symbols, "fed_rate")
+    if _NFP.search(text):
+        return KeywordHit("A", "MACRO_DATA", "medium", "ALL", symbols, "nfp")
 
     return KeywordHit("C", "CRYPTO_NATIVE", "low", "ALL", symbols, "none")
 

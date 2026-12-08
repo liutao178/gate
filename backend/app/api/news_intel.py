@@ -82,6 +82,10 @@ class SettingsIn(BaseModel):
     cooldown_b_cancel: Optional[bool] = None
     cooldown_suppress_hits: Optional[int] = None
     window_archive_hour: Optional[int] = None
+    news_poll_sec: Optional[int] = None
+    jin10_enabled: Optional[bool] = None
+    jin10_important_only: Optional[bool] = None
+    jin10_channel: Optional[int] = None
 
 
 class NewsIngestIn(BaseModel):
