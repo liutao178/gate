@@ -190,8 +190,18 @@ if (Test-PortInUse 5173) {
   if ($ShowWindows) {
     Start-ServiceWindow -Title "Frontend :5173" -WorkDir "$Root\frontend" -Command "npm run dev"
   } else {
-    $npmCmd = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
-    if (-not $npmCmd) { $npmCmd = "$env:ProgramFiles\nodejs\npm.cmd" }
+    # nvm / portable Node may expose npm.exe instead of npm.cmd
+    $npmCmd = $null
+    foreach ($name in @("npm.cmd", "npm.exe", "npm")) {
+      $cmd = Get-Command $name -ErrorAction SilentlyContinue
+      if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) {
+        $npmCmd = $cmd.Source
+        break
+      }
+    }
+    if (-not $npmCmd) {
+      throw "npm not found on PATH (checked npm.cmd / npm.exe). Install Node or open a shell where npm works."
+    }
     $rec = Start-HiddenProcess -Name "frontend" `
       -FilePath $npmCmd `
       -ArgumentList @("run", "dev", "--", "--host", "127.0.0.1", "--port", "5173") `

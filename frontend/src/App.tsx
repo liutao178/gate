@@ -131,9 +131,7 @@ function Shell() {
           }}
         >
           <div className="top-status" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-            {/* <Typography.Text type="secondary">平台选择: </Typography.Text> */}
             <Segmented
-              // size="small"
               value={venue}
               onChange={(v) => setVenue(v as Venue)}
               options={[
