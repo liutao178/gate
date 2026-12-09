@@ -37,15 +37,64 @@ class HardStop:
     take_profit: Optional[Decimal] = None
 
 
+def _default_news_intel() -> Dict[str, Any]:
+    """Fresh NewsIntel runtime state.
+
+    Must build a new nested dict on every call — `bus.reset()` relies on this to drop
+    state left behind by earlier tests.
+    """
+    return {
+        "enabled": True,
+        "phase": "IDLE",
+        "data_trust": "OK",
+        "window_id": None,
+        "scope": None,
+        "symbols": [],
+        "active_events": [],
+        "constraints": {
+            "block_new_entries": False,
+            "cancel_open_orders": False,
+            "max_leverage": None,
+            "max_notional_multiple": None,
+            "slippage_guard": False,
+            "position_action": "none",
+        },
+        "lease_expires_at": None,
+        "lease_expired": False,
+        "recovery_fail_closed": False,
+        "updated_at": None,
+        "metrics": {
+            "blocks_total": 0,
+            "cancels_total": 0,
+            "cancel_latency_ms": 0.0,
+            "source_failures": 0,
+            "lease_expired_total": 0,
+            "recovery_fail_total": 0,
+        },
+    }
+
+
 class SharedStateBus:
+    """Process-wide mutable state shared by feed / strategy / risk / API layers.
+
+    This is a module-level singleton (`bus`), so every field is effectively global.
+    Tests must call `reset()` between cases — see `backend/tests/conftest.py`.
+    """
+
     def __init__(self, queue_maxsize: int = 1000) -> None:
+        self._queue_maxsize = queue_maxsize
+        self._init_state()
+
+    def _init_state(self) -> None:
         self.latest_prices: Dict[str, Decimal] = {}
         self.latest_marks: Dict[str, Decimal] = {}
         self.price_ts_ms: Dict[str, int] = {}
         self.klines: Dict[str, Deque[dict]] = defaultdict(lambda: deque(maxlen=500))
         self.hard_stops: Dict[int, HardStop] = {}
         self.symbol_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self.event_queue: asyncio.Queue[MarketEvent] = asyncio.Queue(maxsize=queue_maxsize)
+        # A fresh Queue is built on every reset: asyncio primitives bind to the loop that first
+        # awaits them, and reusing one across pytest-asyncio's per-test loops raises RuntimeError.
+        self.event_queue: asyncio.Queue[MarketEvent] = asyncio.Queue(maxsize=self._queue_maxsize)
         self.recent_events: Deque[dict] = deque(maxlen=50)
         self.feed_heartbeat_ms: int = 0
         self.orchestrator_heartbeat_ms: int = 0
@@ -76,35 +125,18 @@ class SharedStateBus:
         self.close_intent_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._dedupe: Dict[str, float] = {}
         # NewsIntel runtime state (RiskGuard reads this; no network in hot path)
-        self.news_intel: Dict[str, Any] = {
-            "enabled": True,
-            "phase": "IDLE",
-            "data_trust": "OK",
-            "window_id": None,
-            "scope": None,
-            "symbols": [],
-            "active_events": [],
-            "constraints": {
-                "block_new_entries": False,
-                "cancel_open_orders": False,
-                "max_leverage": None,
-                "max_notional_multiple": None,
-                "slippage_guard": False,
-                "position_action": "none",
-            },
-            "lease_expires_at": None,
-            "lease_expired": False,
-            "recovery_fail_closed": False,
-            "updated_at": None,
-            "metrics": {
-                "blocks_total": 0,
-                "cancels_total": 0,
-                "cancel_latency_ms": 0.0,
-                "source_failures": 0,
-                "lease_expired_total": 0,
-                "recovery_fail_total": 0,
-            },
-        }
+        self.news_intel: Dict[str, Any] = _default_news_intel()
+
+    def reset(self) -> None:
+        """Restore every field to its boot default.
+
+        **Tests only — never call this in the running app.** Background tasks
+        (`trading_orchestrator`, `stop_monitor`, `reconciler`, …) read `bus` on every tick, so
+        resetting mid-flight would silently drop live hard stops, in-flight events and the
+        NewsIntel risk window. Tests get a clean slate between cases via the autouse fixture
+        in `backend/tests/conftest.py`.
+        """
+        self._init_state()
 
     def touch_feed(self, latency_ms: float = 0.0) -> None:
         self.feed_heartbeat_ms = int(time.time() * 1000)

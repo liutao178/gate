@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from app.core.auto_size_check import build_auto_size_payload, checklist_snapshot
 from app.core.gate_client import gate_client
 from app.core.kill_switch import cancel_entry_orders
-from app.core.pnl import drawdown_pct, settings_day_start, update_equity_peak
+from app.core.pnl import compute_pnl, drawdown_pct, settings_day_start, update_equity_peak
 from app.core.position_closer import close_position_market
 from app.core.shared_bus import bus
 from app.database import get_db, get_system_settings
@@ -56,7 +56,7 @@ async def overview(db: AsyncSession = Depends(get_db)) -> ApiResponse:
     for p in positions:
         mark = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol) or p.entry_price
         mult = Decimal(str(p.contract_multiplier or 1))
-        upnl = ((mark - p.entry_price) if p.side == "LONG" else (p.entry_price - mark)) * p.quantity * mult
+        upnl = compute_pnl(p.side, p.entry_price, mark, p.quantity, mult)
         exposure += abs(mark * p.quantity * mult)
         pos_out.append(
             {
