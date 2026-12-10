@@ -4,14 +4,14 @@ import asyncio
 from decimal import Decimal
 from typing import AsyncGenerator
 
-from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from alembic import command as alembic_command
 from app.config import BACKEND_ROOT, get_settings
-from app.models import Base, Strategy, SystemSetting
+from app.models import Strategy, SystemSetting
 
 settings = get_settings()
 engine = create_async_engine(settings.database_url, echo=False)
@@ -60,6 +60,14 @@ def run_migrations_sync(database_url: str | None = None) -> None:
 async def init_db() -> None:
     # Run Alembic before opening the async engine connection to avoid SQLite lock contention.
     await asyncio.to_thread(run_migrations_sync, settings.database_url)
+
+    # `PRAGMA journal_mode=WAL` must run outside any transaction: on a brand-new (rollback-journal)
+    # database SQLite raises "cannot change into wal mode from within a transaction". That stayed
+    # hidden for a long time because an existing WAL database treats the pragma as a no-op — a
+    # fresh install would simply fail to boot. AUTOCOMMIT is required here.
+    async with engine.execution_options(isolation_level="AUTOCOMMIT").connect() as conn:
+        await conn.execute(text("PRAGMA journal_mode=WAL"))
+
     async with engine.begin() as conn:
         # Gate moved "模拟交易" (futures testnet) to a new host; old fx-api-testnet keys no longer match it.
         await conn.execute(
@@ -69,7 +77,6 @@ async def init_db() -> None:
             ),
             {"new": "https://api-testnet.gateapi.io/api/v4"},
         )
-        await conn.execute(text("PRAGMA journal_mode=WAL"))
     async with SessionLocal() as session:
         await seed_defaults(session)
 
