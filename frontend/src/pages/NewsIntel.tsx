@@ -39,6 +39,7 @@ import {
 } from "../api/client";
 import { formatDateTime, formatDateTimeUtc } from "../utils/datetime";
 import NewsRiskPosture from "../components/NewsRiskPosture";
+import NewsConfirmMetrics from "../components/NewsConfirmMetrics";
 import { NEWS_SCOPE_LABEL, NEWS_SEVERITY_LABEL, label } from "../utils/labels";
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -371,17 +372,7 @@ export default function NewsIntelPage() {
             }}
           />
 
-          <Card title="确认数据" style={{ marginBottom: 16 }}>
-            {(confirm || []).map((c) => (
-              <div key={c.metric_key} style={{ marginBottom: 10 }}>
-                <Typography.Text strong>{c.metric_key}</Typography.Text>
-                {c.is_eod ? <Tag style={{ marginLeft: 8 }}>EOD</Tag> : null}
-                <div style={{ fontSize: 12 }}>as_of: {c.as_of || "-"}</div>
-                <pre style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>{JSON.stringify(c.value, null, 2)}</pre>
-              </div>
-            ))}
-            {!confirm?.length && <Typography.Text type="secondary">暂无确认数据（源可能不可达）</Typography.Text>}
-          </Card>
+          <NewsConfirmMetrics items={confirm || []} />
 
           <Card title="数据源健康" style={{ marginBottom: 16 }}>
             <div style={{ marginBottom: 8 }}>Trust: {trust?.data_trust}</div>

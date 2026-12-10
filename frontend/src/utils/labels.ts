@@ -361,3 +361,32 @@ export const POSITION_ACTION_LABEL: LabelMap = {
   tighten: "收紧止损",
   reduce: "按比例减仓",
 };
+
+/** NewsIntel 确认数据的指标键（`ni_confirm_metrics.metric_key`）。 */
+export const CONFIRM_METRIC_LABEL: LabelMap = {
+  btc_spot_etf_net_flow: "BTC 现货 ETF 净流入",
+  fedwatch_probe: "CME FedWatch 探测",
+};
+
+/** 确认数据 value 里的字段名。 */
+export const CONFIRM_FIELD_LABEL: LabelMap = {
+  net_flow: "净流入",
+  unit: "单位",
+  reachable: "接口可达",
+  cut_prob: "降息概率",
+  hike_prob: "加息概率",
+  hold_prob: "不变概率",
+};
+
+/** 确认数据的计量单位。 */
+export const CONFIRM_UNIT_LABEL: LabelMap = {
+  unknown_scrape: "来源页面未标注",
+  usd_million: "百万美元",
+};
+
+/** 确认数据来源。 */
+export const CONFIRM_SOURCE_LABEL: LabelMap = {
+  farside: "Farside（ETF 流向）",
+  fedwatch: "CME FedWatch",
+  template: "内置模板",
+};
