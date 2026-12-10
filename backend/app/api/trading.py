@@ -37,28 +37,38 @@ async def overview(db: AsyncSession = Depends(get_db)) -> ApiResponse:
 async def klines(
     symbol: str = Query("BTC_USDT"),
     timeframe: str = Query("15m"),
+    with_markers: bool = Query(True),
     db: AsyncSession = Depends(get_db),
 ) -> ApiResponse:
+    """Cached candles plus (optionally) recent fills for chart markers.
+
+    `with_markers=False` skips the TradeOrder query — the dashboard chart only draws candles,
+    so it asks for the cheaper payload.
+    """
     candles = bus.get_klines(symbol, timeframe)
     markers = []
-    orders = (
-        await db.scalars(
-            select(TradeOrder)
-            .where(TradeOrder.symbol == symbol, TradeOrder.status == "FILLED")
-            .order_by(TradeOrder.created_at.desc())
-            .limit(50)
-        )
-    ).all()
-    for o in orders:
-        markers.append(
-            {
-                "time": int(o.created_at.timestamp()),
-                "side": o.side,
-                "price": str(o.average_fill_price or o.price or 0),
-                "exec_channel": o.exec_channel,
-            }
-        )
-    return ApiResponse(request_id=_rid(), data={"symbol": symbol, "timeframe": timeframe, "candles": candles, "markers": markers})
+    if with_markers:
+        orders = (
+            await db.scalars(
+                select(TradeOrder)
+                .where(TradeOrder.symbol == symbol, TradeOrder.status == "FILLED")
+                .order_by(TradeOrder.created_at.desc())
+                .limit(50)
+            )
+        ).all()
+        for o in orders:
+            markers.append(
+                {
+                    "time": int(o.created_at.timestamp()),
+                    "side": o.side,
+                    "price": str(o.average_fill_price or o.price or 0),
+                    "exec_channel": o.exec_channel,
+                }
+            )
+    return ApiResponse(
+        request_id=_rid(),
+        data={"symbol": symbol, "timeframe": timeframe, "candles": candles, "markers": markers},
+    )
 
 
 @router.get("/orders", response_model=ApiResponse)

@@ -5,6 +5,17 @@ import { closePosition, getKlines } from "../api/client";
 import { useSnapshot } from "../state/SnapshotContext";
 import { useVenue } from "../venue/VenueContext";
 
+/** Backend candle rows → lightweight-charts format. */
+function toCandles(data: any) {
+  return (data?.candles || []).map((c: any) => ({
+    time: c.ts as number,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+  }));
+}
+
 export default function Dashboard() {
   const { venue } = useVenue();
   const isGold = venue === "gold";
@@ -29,18 +40,32 @@ export default function Dashboard() {
       });
       seriesRef.current = chartApi.current.addCandlestickSeries();
     }
-    getKlines(symbol, "15m").then((data) => {
-      const candles = (data.candles || []).map((c: any) => ({
-        time: c.ts as number,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }));
-      seriesRef.current?.setData(candles);
-      chartApi.current?.timeScale().fitContent();
-    });
-  }, [symbol, overview?.channels?.latest_prices?.[symbol]]);
+    // Full (re)load only when the symbol changes — adapt the viewport then, and only then.
+    let cancelled = false;
+    getKlines(symbol, "15m", false)
+      .then((data) => {
+        if (cancelled) return;
+        seriesRef.current?.setData(toCandles(data));
+        chartApi.current?.timeScale().fitContent();
+      })
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol]);
+
+  useEffect(() => {
+    // Refresh the candles without touching the viewport, so panning/zooming survives.
+    // 15m candles do not need a 5 s refresh; this used to re-fetch 500 candles on every
+    // price tick and reset the chart because of the `fitContent()` above.
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      getKlines(symbol, "15m", false)
+        .then((data) => seriesRef.current?.setData(toCandles(data)))
+        .catch(console.error);
+    }, 30000);
+    return () => clearInterval(t);
+  }, [symbol]);
 
   const events = overview?.channels?.recent_events || [];
 

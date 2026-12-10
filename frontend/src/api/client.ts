@@ -30,8 +30,10 @@ export async function getOverview() {
   return data.data;
 }
 
-export async function getKlines(symbol: string, timeframe: string) {
-  const { data } = await api.get("/api/trading/klines", { params: { symbol, timeframe } });
+export async function getKlines(symbol: string, timeframe: string, withMarkers = true) {
+  const { data } = await api.get("/api/trading/klines", {
+    params: { symbol, timeframe, with_markers: withMarkers },
+  });
   return data.data;
 }
 
