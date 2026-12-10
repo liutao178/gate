@@ -390,3 +390,20 @@ export const CONFIRM_SOURCE_LABEL: LabelMap = {
   fedwatch: "CME FedWatch",
   template: "内置模板",
 };
+
+/** NewsIntel 数据源（`ni_source_health.source`）。 */
+export const NEWS_SOURCE_LABEL: LabelMap = {
+  template: "内置日历模板",
+  csv_import: "CSV 导入",
+  fed_fomc: "Fed FOMC 日历",
+  fed_rss: "Fed 货币政策 RSS",
+  farside: "Farside ETF 流向",
+  fedwatch: "CME FedWatch",
+};
+
+/** 数据源健康状态：连续失败 ≥3 次为 UNAVAILABLE，否则记 STALE。 */
+export const NEWS_SOURCE_STATE_LABEL: LabelMap = {
+  OK: "正常",
+  STALE: "偶发失败",
+  UNAVAILABLE: "不可用",
+};

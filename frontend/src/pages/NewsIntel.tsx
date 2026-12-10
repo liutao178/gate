@@ -40,6 +40,7 @@ import {
 import { formatDateTime, formatDateTimeUtc } from "../utils/datetime";
 import NewsRiskPosture from "../components/NewsRiskPosture";
 import NewsConfirmMetrics from "../components/NewsConfirmMetrics";
+import NewsSourceHealth from "../components/NewsSourceHealth";
 import { NEWS_SCOPE_LABEL, NEWS_SEVERITY_LABEL, label } from "../utils/labels";
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -374,15 +375,7 @@ export default function NewsIntelPage() {
 
           <NewsConfirmMetrics items={confirm || []} />
 
-          <Card title="数据源健康" style={{ marginBottom: 16 }}>
-            <div style={{ marginBottom: 8 }}>Trust: {trust?.data_trust}</div>
-            {(trust?.sources || []).map((s: any) => (
-              <div key={s.source}>
-                <Tag color={s.state === "OK" ? "green" : "orange"}>{s.state}</Tag>
-                {s.source}
-              </div>
-            ))}
-          </Card>
+          <NewsSourceHealth trust={trust} />
 
           <Drawer
             title="消息情报设置"
