@@ -39,6 +39,7 @@ import {
   TRIGGER_PRICE_TYPE_LABEL,
   label,
 } from "../utils/labels";
+import { CUSTOM_RULE_INDICATORS, paramSpecFor } from "./strategyParams";
 
 const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABEL).map(([value, label]) => ({
   value,
@@ -85,13 +86,7 @@ function emptyFormForVenue() {
     take_profit_trigger_price_type: gold ? "LAST" : "MARK",
     protection_expiration_seconds: 604800,
     custom_prompt: "",
-    params_json: {
-      ema_fast: 20,
-      ema_slow: 50,
-      atr_period: 14,
-      sl_atr_mult: 1.5,
-      tp_atr_mult: 2.5,
-    },
+    params_json: { ...paramSpecFor("EMA_PULLBACK").defaults },
   };
 }
 
@@ -174,6 +169,25 @@ export default function StrategyManager() {
   const [importing, setImporting] = useState(false);
   const [form] = Form.useForm();
   const [cmp, setCmp] = useState<{ name: string; data: any } | null>(null);
+  // 参数步骤按类型渲染。这里用显式 state 而不是 Form.useWatch：步骤 0 的字段在
+  // 切到第 2 步时会被卸载，useWatch 在卸载后拿不到值，参数表就不会跟着类型换。
+  const [strategyType, setStrategyType] = useState<string>("EMA_PULLBACK");
+
+  // 切换到某类型时，只为「缺失的键」补默认值；编辑已有策略时不会盖掉它的旧参数。
+  useEffect(() => {
+    if (!open) return;
+    const { defaults } = paramSpecFor(strategyType);
+    const current = (form.getFieldValue("params_json") as Record<string, unknown>) || {};
+    const next = { ...current };
+    let changed = false;
+    for (const [k, v] of Object.entries(defaults)) {
+      if (next[k] === undefined) {
+        next[k] = v;
+        changed = true;
+      }
+    }
+    if (changed) form.setFieldValue(["params_json"], next);
+  }, [open, strategyType, form]);
 
   const reload = async () => setRows(await listStrategies());
   useEffect(() => {
@@ -183,6 +197,7 @@ export default function StrategyManager() {
 
   const openCreate = () => {
     setEditingId(null);
+    setStrategyType("EMA_PULLBACK");
     form.setFieldsValue(emptyFormForVenue());
     setStep(0);
     setOpen(true);
@@ -210,18 +225,37 @@ export default function StrategyManager() {
 
   const openEdit = (row: any) => {
     setEditingId(row.id);
+    setStrategyType(row.strategy_type || "EMA_PULLBACK");
     form.setFieldsValue(row);
     setStep(0);
     setOpen(true);
   };
 
   const save = async () => {
-    const values = await form.validateFields();
+    let values: any;
+    try {
+      values = await form.validateFields();
+    } catch (err: any) {
+      // 校验失败时字段可能在别的步骤上，直接把用户带过去，否则点了保存像没反应
+      const firstName = err?.errorFields?.[0]?.name;
+      const top = Array.isArray(firstName) ? String(firstName[0]) : String(firstName ?? "");
+      if (["name", "strategy_type", "market_type", "symbol", "timeframe"].includes(top)) setStep(0);
+      else if (top === "params_json") setStep(1);
+      else setStep(2);
+      return;
+    }
+    // 空的数值框会变成 null，后端 `float(params.get("x"))` 会直接报错 → 提交前剔除空值
+    const params: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries((values.params_json || {}) as Record<string, unknown>)) {
+      if (v === null || v === undefined || v === "") continue;
+      params[k] = v;
+    }
+    const payload = { ...values, params_json: params };
     if (editingId) {
-      await updateStrategy(editingId, values);
+      await updateStrategy(editingId, payload);
       message.success("策略已更新（版本+1）");
     } else {
-      await createStrategy({ ...values, status: "PAUSED" });
+      await createStrategy({ ...payload, status: "PAUSED" });
       message.success("策略已创建");
     }
     setOpen(false);
@@ -447,7 +481,7 @@ export default function StrategyManager() {
           items={[{ title: "基础" }, { title: "参数" }, { title: "AI/风控" }]}
         />
         <Form form={form} layout="vertical" initialValues={emptyFormForVenue()}>
-          {step === 0 && (
+          <div style={{ display: step === 0 ? undefined : "none" }}>
             <>
               <Form.Item name="name" label="名称" rules={[{ required: true }]}>
                 <Input />
@@ -467,7 +501,10 @@ export default function StrategyManager() {
                   </div>,
                 )}
               >
-                <Select options={STRATEGY_TYPE_OPTIONS} />
+                <Select
+                  options={STRATEGY_TYPE_OPTIONS}
+                  onChange={(v: string) => setStrategyType(v)}
+                />
               </Form.Item>
               <Form.Item
                 name="market_type"
@@ -515,57 +552,95 @@ export default function StrategyManager() {
                 />
               </Form.Item>
             </>
-          )}
-          {step === 1 && (
+          </div>
+          <div style={{ display: step === 1 ? undefined : "none" }}>
             <>
-              <Form.Item
-                name={["params_json", "ema_fast"]}
-                label={labelHint(
-                  "EMA 快线周期",
-                  "指数移动平均的快线。回调策略要求价格回到快线附近才入场；数值越小越灵敏、信号越多。默认 20。",
-                )}
-              >
-                <InputNumber style={{ width: "100%" }} />
-              </Form.Item>
-              <Form.Item
-                name={["params_json", "ema_slow"]}
-                label={labelHint(
-                  "EMA 慢线周期",
-                  "用来判断大方向：快线在慢线上方只做多、下方只做空。默认 50，应大于快线周期。",
-                )}
-              >
-                <InputNumber style={{ width: "100%" }} />
-              </Form.Item>
-              <Form.Item
-                name={["params_json", "atr_period"]}
-                label={labelHint(
-                  "ATR 周期",
-                  "ATR（平均真实波幅）的统计长度，代表近期波动大小。止损/止盈距离都按 ATR 的倍数算，改它等于改止损止盈。默认 14。",
-                )}
-              >
-                <InputNumber style={{ width: "100%" }} />
-              </Form.Item>
-              <Form.Item
-                name={["params_json", "sl_atr_mult"]}
-                label={labelHint(
-                  "止损 ATR 倍数",
-                  "止损距离 = ATR × 该倍数。倍数越大越不容易被噪声扫掉，但单笔亏损上限也越大（仓位由「单笔风险占比」反算）。默认 1.5。",
-                )}
-              >
-                <InputNumber style={{ width: "100%" }} step={0.1} />
-              </Form.Item>
-              <Form.Item
-                name={["params_json", "tp_atr_mult"]}
-                label={labelHint(
-                  "止盈 ATR 倍数",
-                  "止盈距离 = ATR × 该倍数。它与止损倍数之比≈盈亏比（默认 2.5 / 1.5 ≈ 1.67）。",
-                )}
-              >
-                <InputNumber style={{ width: "100%" }} step={0.1} />
-              </Form.Item>
+              {paramSpecFor(strategyType).fields.map((f) => (
+                <Form.Item
+                  key={f.key}
+                  name={["params_json", f.key]}
+                  label={labelHint(f.label, f.hint)}
+                  rules={f.optional ? [] : [{ required: true, message: `请填写${f.label}` }]}
+                >
+                  <InputNumber
+                    style={{ width: "100%" }}
+                    min={f.min}
+                    max={f.max}
+                    step={f.step}
+                    placeholder={f.placeholder}
+                  />
+                </Form.Item>
+              ))}
+
+              {strategyType === "CUSTOM_RULE" && (
+                <>
+                  <Form.Item
+                    name={["params_json", "combine"]}
+                    label={labelHint("条件组合方式", "多条规则之间是「全部满足」还是「任一满足」；单条规则时无影响。")}
+                  >
+                    <Select
+                      options={[
+                        { value: "AND", label: "全部满足（AND）" },
+                        { value: "OR", label: "任一满足（OR）" },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    name={["params_json", "direction"]}
+                    label={labelHint("命中后的方向", "规则全部（或任一）成立时给出的信号方向；现货只做多，做空信号会被丢弃。")}
+                  >
+                    <Select
+                      options={[
+                        { value: "LONG", label: "做多" },
+                        { value: "SHORT", label: "做空" },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.List name={["params_json", "rules"]}>
+                    {(fields, { add, remove }) => (
+                      <>
+                        <div style={{ fontSize: 12, color: "#8b9bb0", marginBottom: 6 }}>
+                          规则（指标 与 阈值 比较，命中率=所有条件成立）
+                        </div>
+                        {fields.map(({ key, name, ...rest }) => (
+                          <Space key={key} align="baseline" style={{ display: "flex", marginBottom: 8 }}>
+                            <Form.Item {...rest} name={[name, "indicator"]} rules={[{ required: true, message: "选指标" }]}>
+                              <Select
+                                style={{ width: 130 }}
+                                placeholder="指标"
+                                options={CUSTOM_RULE_INDICATORS}
+                              />
+                            </Form.Item>
+                            <Form.Item {...rest} name={[name, "op"]}>
+                              <Select
+                                style={{ width: 64 }}
+                                options={[
+                                  { value: ">", label: ">" },
+                                  { value: "<", label: "<" },
+                                  { value: "==", label: "=" },
+                                ]}
+                              />
+                            </Form.Item>
+                            <Form.Item {...rest} name={[name, "threshold"]} rules={[{ required: true, message: "填阈值" }]}>
+                              <InputNumber style={{ width: 110 }} placeholder="阈值" />
+                            </Form.Item>
+                            <Button type="text" danger onClick={() => remove(name)}>
+                              删除
+                            </Button>
+                          </Space>
+                        ))}
+                        <Button block onClick={() => add({ op: ">", threshold: 0 })}>
+                          + 添加一条规则
+                        </Button>
+                      </>
+                    )}
+                  </Form.List>
+                </>
+              )}
             </>
-          )}
-          {step === 2 && (
+          </div>
+
+          <div style={{ display: step === 2 ? undefined : "none" }}>
             <>
               <Form.Item
                 name="enable_ai_filter"
@@ -642,7 +717,7 @@ export default function StrategyManager() {
                 <InputNumber style={{ width: "100%" }} min={3600} max={2592000} />
               </Form.Item>
             </>
-          )}
+          </div>
         </Form>
       </Drawer>
     </div>
