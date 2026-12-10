@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -44,12 +44,55 @@ class MarketFeed:
         self._conn = None
         self._stale_alerted = False
 
+    # How many past bars to synthesise per symbol/timeframe in mock mode.
+    # Two reasons: the chart has something to draw, and `_evaluate_strategies`
+    # skips any timeframe with fewer than 40 candles (so nothing ever traded in mock).
+    MOCK_HISTORY_BARS = 500
+
+    def seed_mock_history(self) -> None:
+        """Fill `bus.klines` with plausible past bars around the current price.
+
+        Mock only: no exchange call, deterministic (seeded rng), and a no-op once candles
+        already exist for the key — so a restart over a warm bus won't duplicate history.
+        """
+        now = time.time()
+        for symbol, anchor in self._prices.items():
+            for tf, sec in TF_SECONDS.items():
+                key = f"{symbol}:{tf}"
+                if bus.get_klines(symbol, tf):
+                    continue
+                bars: list[dict] = []
+                # Walk backwards from the current bucket, then reverse into ascending order.
+                price = anchor
+                for i in range(self.MOCK_HISTORY_BARS):
+                    ts = int((now // sec) * sec) - (self.MOCK_HISTORY_BARS - 1 - i) * sec
+                    drift = self._rng.gauss(0, 0.0025)
+                    open_px = price
+                    close_px = max(open_px * (1 + drift), 0.01)
+                    span = abs(self._rng.gauss(0, 0.0015)) * open_px
+                    high = max(open_px, close_px) + span
+                    low = min(open_px, close_px) - span
+                    bars.append(
+                        {
+                            "ts": ts,
+                            "open": round(open_px, 2),
+                            "high": round(high, 2),
+                            "low": round(max(low, 0.01), 2),
+                            "close": round(close_px, 2),
+                            "volume": round(abs(self._rng.gauss(100, 30)), 2),
+                        }
+                    )
+                    price = close_px
+                for bar in bars:
+                    bus.append_kline(key, bar)
+                # Leave the live bucket aligned with the seeded tail so the next tick extends it.
+                self._prices[symbol] = round(bars[-1]["close"], 2) if bars else anchor
+
     async def start(self) -> None:
         if self._task and not self._task.done():
             return
         self._running = True
         self._task = asyncio.create_task(self._run(), name="market_feed")
-
     async def stop(self) -> None:
         self._running = False
         await self._stop_ws()
@@ -128,6 +171,7 @@ class MarketFeed:
                         self._rest_fallback = False
                         bus.market_source = "mock"
                         bus.open_blocked_stale_market = False
+                        self.seed_mock_history()
                         await self._tick_mock(session, max_age)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("market_feed loop error: %s", exc)

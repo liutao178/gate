@@ -16,6 +16,53 @@ function toCandles(data: any) {
   }));
 }
 
+/**
+ * Fills → chart markers.
+ *
+ * lightweight-charts only draws a marker when its `time` matches a data point exactly, and
+ * the backend returns real execution timestamps. So each fill is snapped down to the bar it
+ * belongs to, drops out if that bar isn't loaded, and the list is sorted ascending (the API
+ * returns newest first, which the library rejects).
+ */
+function toMarkers(data: any, tfSeconds: number) {
+  const bars = new Set<number>((data?.candles || []).map((c: any) => c.ts as number));
+  const used = new Set<string>();
+
+  return (data?.markers || [])
+    .map((m: any) => {
+      const price = Number(m.price);
+      const time = Math.floor(Number(m.time) / tfSeconds) * tfSeconds;
+      // `price <= 0` shows up for NEWS_INTEL / cancel-only rows — nothing to plot.
+      if (!Number.isFinite(price) || price <= 0 || !bars.has(time)) return null;
+      const isBuy = String(m.side).toUpperCase() === "BUY";
+      return {
+        time: time as any,
+        position: (isBuy ? "belowBar" : "aboveBar") as "belowBar" | "aboveBar",
+        color: isBuy ? "#26a69a" : "#ef5350",
+        shape: (isBuy ? "arrowUp" : "arrowDown") as "arrowUp" | "arrowDown",
+        text: `${isBuy ? "买" : "卖"} ${price.toFixed(2)}`,
+        _key: `${time}:${m.side}:${price.toFixed(2)}`,
+      };
+    })
+    .filter((m: any): m is NonNullable<typeof m> => m !== null)
+    .filter((m: any) => {
+      if (used.has(m._key)) return false;      // same fill returned twice
+      used.add(m._key);
+      return true;
+    })
+    .sort((a: any, b: any) => a.time - b.time);
+}
+
+const TF_SECONDS: Record<string, number> = {
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "4h": 14400,
+  "1d": 86400,
+};
+
 export default function Dashboard() {
   const { venue } = useVenue();
   const isGold = venue === "gold";
@@ -42,10 +89,11 @@ export default function Dashboard() {
     }
     // Full (re)load only when the symbol changes — adapt the viewport then, and only then.
     let cancelled = false;
-    getKlines(symbol, "15m", false)
+    getKlines(symbol, "15m", true)
       .then((data) => {
         if (cancelled) return;
         seriesRef.current?.setData(toCandles(data));
+        seriesRef.current?.setMarkers(toMarkers(data, TF_SECONDS["15m"]));
         chartApi.current?.timeScale().fitContent();
       })
       .catch(console.error);
@@ -60,8 +108,11 @@ export default function Dashboard() {
     // price tick and reset the chart because of the `fitContent()` above.
     const t = setInterval(() => {
       if (document.hidden) return;
-      getKlines(symbol, "15m", false)
-        .then((data) => seriesRef.current?.setData(toCandles(data)))
+      getKlines(symbol, "15m", true)
+        .then((data) => {
+          seriesRef.current?.setData(toCandles(data));
+          seriesRef.current?.setMarkers(toMarkers(data, TF_SECONDS["15m"]));
+        })
         .catch(console.error);
     }, 30000);
     return () => clearInterval(t);
