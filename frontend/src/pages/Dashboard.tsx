@@ -130,7 +130,7 @@ export default function Dashboard() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message={overview?.note || "黄金通道：策略管理已可用，MT5 行情与下单待接入"}
+          title={overview?.note || "黄金通道：策略管理已可用，MT5 行情与下单待接入"}
         />
       )}
       <div className="metric-grid">

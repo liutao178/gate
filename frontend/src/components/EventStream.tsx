@@ -369,7 +369,7 @@ export default function EventStream({
 
               return {
                 key: g.key,
-                dot: (
+                icon: (
                   <span
                     style={{
                       display: "inline-flex",
@@ -386,7 +386,7 @@ export default function EventStream({
                     {g.icon}
                   </span>
                 ),
-                children: (
+                content: (
                   <div style={{ marginTop: -2 }}>
                     <div style={{ fontSize: 13, fontWeight: 600, color: token.colorText }}>{g.title}</div>
 
@@ -416,7 +416,7 @@ export default function EventStream({
                       {g.facts.map((f) => (
                         <Tag
                           key={f}
-                          bordered={false}
+                          variant="filled"
                           style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: "18px" }}
                         >
                           {f}
@@ -424,7 +424,7 @@ export default function EventStream({
                       ))}
                       {g.count > 1 && (
                         <Tooltip title={firstAt ? `相同事件合并显示，最早一次在 ${clockText(firstAt)}` : undefined}>
-                          <Tag bordered={false} color="blue" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: "18px" }}>
+                          <Tag variant="filled" color="blue" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: "18px" }}>
                             重复 {g.count} 次
                           </Tag>
                         </Tooltip>

@@ -88,7 +88,7 @@ function NewsCompare({ data }: { data: any }) {
         type={color as any}
         showIcon
         style={{ marginBottom: 12 }}
-        message={`结论 ${verdict.status}（置信 ${verdict.confidence}）· 建议 position_action ${
+        title={`结论 ${verdict.status}（置信 ${verdict.confidence}）· 建议 position_action ${
           verdict.recommendation === "KEEP" ? "保持当前配置" : "=none"
         }`}
         description={
@@ -223,7 +223,7 @@ export default function StrategyManager() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="黄金通道：从 Gate 导入的是本地策略副本，启停只影响本通道，不会改动 Gate 的 RUNNING。"
+          title="黄金通道：从 Gate 导入的是本地策略副本，启停只影响本通道，不会改动 Gate 的 RUNNING。"
         />
       )}
       <Table
