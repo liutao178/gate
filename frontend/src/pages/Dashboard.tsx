@@ -5,7 +5,7 @@ import { closePosition, getKlines } from "../api/client";
 import EventStream from "../components/EventStream";
 import { MARGIN_MODE_LABEL, POSITION_MODE_LABEL, SIGNAL_LABEL, label } from "../utils/labels";
 import { useSnapshot } from "../state/SnapshotContext";
-import { useVenue } from "../venue/VenueContext";
+import { useVenue } from "../venue/useVenue";
 
 /** Backend candle rows → lightweight-charts format. */
 function toCandles(data: any) {

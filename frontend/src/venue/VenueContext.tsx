@@ -1,32 +1,20 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { setApiVenue } from "../api/client";
+import {
+  VENUE_STORAGE_KEY,
+  VenueContext,
+  readInitialVenue,
+  type Venue,
+  type VenueContextValue,
+} from "./useVenue";
 
-export type Venue = "gate" | "gold";
-
-type VenueContextValue = {
-  venue: Venue;
-  setVenue: (v: Venue) => void;
-  apiBase: string;
-  label: string;
-};
-
-const STORAGE_KEY = "gate-boot.venue";
-
-const VenueContext = createContext<VenueContextValue | null>(null);
-
-function readInitial(): Venue {
-  try {
-    const v = localStorage.getItem(STORAGE_KEY);
-    if (v === "gold" || v === "gate") return v;
-  } catch {
-    /* ignore */
-  }
-  return "gate";
-}
-
+/**
+ * Only the provider lives here — the context object and `useVenue` are in `./useVenue`.
+ * Keeping components and hooks in one module disables fast refresh for the whole file.
+ */
 export function VenueProvider({ children }: { children: ReactNode }) {
   const [venue, setVenueState] = useState<Venue>(() => {
-    const initial = readInitial();
+    const initial = readInitialVenue();
     // Sync before any child effect fetches — avoids Gate ids on Gold API.
     setApiVenue(initial);
     return initial;
@@ -36,7 +24,7 @@ export function VenueProvider({ children }: { children: ReactNode }) {
     setApiVenue(v);
     setVenueState(v);
     try {
-      localStorage.setItem(STORAGE_KEY, v);
+      localStorage.setItem(VENUE_STORAGE_KEY, v);
     } catch {
       /* ignore */
     }
@@ -53,10 +41,4 @@ export function VenueProvider({ children }: { children: ReactNode }) {
   );
 
   return <VenueContext.Provider value={value}>{children}</VenueContext.Provider>;
-}
-
-export function useVenue() {
-  const ctx = useContext(VenueContext);
-  if (!ctx) throw new Error("useVenue must be used within VenueProvider");
-  return ctx;
 }

@@ -16,7 +16,8 @@ import NewsIntelPage from "./pages/NewsIntel";
 import KillSwitchButton from "./components/KillSwitchButton";
 import { getOverview, getReady, subscribeSnapshot } from "./api/client";
 import { SnapshotContext } from "./state/SnapshotContext";
-import { VenueProvider, useVenue, type Venue } from "./venue/VenueContext";
+import { VenueProvider } from "./venue/VenueContext";
+import { useVenue, type Venue } from "./venue/useVenue";
 
 const { Header, Sider, Content } = Layout;
 

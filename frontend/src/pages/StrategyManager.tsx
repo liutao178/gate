@@ -28,7 +28,7 @@ import {
   toggleStrategy,
   updateStrategy,
 } from "../api/client";
-import { useVenue } from "../venue/VenueContext";
+import { useVenue } from "../venue/useVenue";
 import { METRIC_SOURCE_LABEL, STRATEGY_TYPE_LABEL, label } from "../utils/labels";
 
 const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABEL).map(([value, label]) => ({

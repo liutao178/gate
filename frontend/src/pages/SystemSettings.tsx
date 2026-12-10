@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button, Card, Form, Input, InputNumber, Select, Space, Switch, Tabs, Tag, Typography, message } from "antd";
 import {
   getAutoSizeChecklist,
@@ -9,7 +9,7 @@ import {
   testMt5,
   testOpenAI,
 } from "../api/client";
-import { useVenue } from "../venue/VenueContext";
+import { useVenue } from "../venue/useVenue";
 
 const PROVIDER_PRESETS: Record<string, { base_url: string; model: string }> = {
   openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -34,7 +34,7 @@ export default function SystemSettings() {
       <Tag color="red">未配置</Tag>
     );
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const s = await getSettings();
     setInfo(s);
     if (venue === "gold") {
@@ -54,11 +54,11 @@ export default function SystemSettings() {
       gate_live_api_secret: "",
       confirm_live: "",
     });
-  };
+  }, [form, venue]);
 
   useEffect(() => {
     load().catch(console.error);
-  }, [venue]);
+  }, [load]);
 
   const save = async () => {
     const values = await form.validateFields();
