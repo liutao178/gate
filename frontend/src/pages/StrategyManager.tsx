@@ -251,12 +251,19 @@ export default function StrategyManager() {
       params[k] = v;
     }
     const payload = { ...values, params_json: params };
-    if (editingId) {
-      await updateStrategy(editingId, payload);
-      message.success("策略已更新（版本+1）");
-    } else {
-      await createStrategy({ ...payload, status: "PAUSED" });
-      message.success("策略已创建");
+    try {
+      if (editingId) {
+        await updateStrategy(editingId, payload);
+        message.success("策略已更新（版本+1）");
+      } else {
+        await createStrategy({ ...payload, status: "PAUSED" });
+        message.success("策略已创建");
+      }
+    } catch (err: any) {
+      // 后端拒绝的理由（409 运行中 / 400 网格不许实盘等）要让人看到，不能只落在控制台
+      const detail = err?.response?.data?.detail;
+      message.error(typeof detail === "string" ? detail : err?.message || "保存失败");
+      return;
     }
     setOpen(false);
     reload();
@@ -425,9 +432,21 @@ export default function StrategyManager() {
                     </Button>
                   </>
                 )}
-                <Button size="small" onClick={() => openEdit(row)}>
-                  编辑
-                </Button>
+                {row.status === "RUNNING" ? (
+                  // 后端对 RUNNING 的策略直接 409（防止边跑边改参数与在途仓/挂单错配），
+                  // 所以这里就不给点——而不是点完再报一个控制台错误。
+                  <Tooltip title="运行中的策略不允许编辑，请先暂停（右侧开关）">
+                    <span>
+                      <Button size="small" disabled>
+                        编辑
+                      </Button>
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Button size="small" onClick={() => openEdit(row)}>
+                    编辑
+                  </Button>
+                )}
                 <Button
                   size="small"
                   danger
