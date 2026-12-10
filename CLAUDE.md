@@ -80,6 +80,33 @@ cd backend
 
 > 历史：原 `_COLUMN_MIGRATIONS` 的 45 条手写 `ALTER TABLE ADD COLUMN` 没带 `NOT NULL`，导致旧库里有 36 个列与 `models.py` 声明不一致。迁移到 Alembic 时已由 revision `9f0f32b973b3`（`enforce_legacy_not_null`）自动回填并收紧。
 
+### 重置交易历史
+
+库里跑脏了（跨环境混数据、测试残留）时：
+
+```powershell
+.\stop-all.ps1                                  # 先停后端，避免后台任务中途写入
+cd backend
+.\.venv\Scripts\python -m scripts.reset_trading_data            # 干跑，先看要删什么
+.\.venv\Scripts\python -m scripts.reset_trading_data --yes      # 真删（自动备份）
+```
+
+清掉交易历史与 NewsIntel 抓取数据，**保留 API Key、执行模式、阈值、策略定义和新闻日历**。
+不要用“删 `.db` 重建”取代它 —— 那会连带丢掉 `system_settings` 里的密钥。
+
+### WAL 模式下不要用复制文件的方式备份
+
+库开了 `journal_mode=WAL`，新数据先进 `-wal` 文件，**只复制 `.db` 会丢掉未合并的写入**（实测：
+复制出来的副本可能比实际少一批行）。正确做法：
+
+```python
+src = sqlite3.connect(db); dst = sqlite3.connect(backup)
+src.backup(dst)          # WAL-safe；shutil.copy2 不安全
+dst.close(); src.close()
+```
+
+`scripts/reset_trading_data.py` 和之前的备份脚本都用的 `backup()`。
+
 ---
 
 ## 4. `bus` 是全局可变单例，测试靠 `reset()` 隔离
