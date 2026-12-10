@@ -1,9 +1,16 @@
 # Gate AI Trader · 系统功能清单
 
-**版本口径**：v1.0.9（含「防爆仓专项」）  
-**编写日期**：2026-12-07  
-**依据**：`backend/app`、`frontend/src`、`backend/tests`、`backend/scripts` 源码核对，并整合 `Functional-Spec-v1.0.8.md`（逐模块行为细节）与 `Gate-v1.0.9-防爆仓专项.md`（强平防护设计与 Testnet 验证记录）。  
+**版本口径**：v1.0.9（含「防爆仓专项」）+ 2026-12-09/10 工程化改动（Alembic 迁移、SSE 实时推送、ruff/eslint/CI）  
+**编写日期**：2026-12-07 · **最近核对**：2026-12-10（对照 `main` 提交 `1f4eff1`）  
+**依据**：`backend/app`、`frontend/src`、`backend/tests`、`backend/scripts`、`backend/alembic` 源码核对，并整合 `Functional-Spec-v1.0.8.md`（逐模块行为细节）与 `Gate-v1.0.9-防爆仓专项.md`（强平防护设计与 Testnet 验证记录）。  
 **用途**：一份"系统现在能做什么"的完整清单，按功能域列出每项能力、入口、关键参数与状态。需要更细的算法/时序，请跳转到上述两份文档对应章节。
+
+> 核对口径：以核对当天的仓库代码为准，`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q` → **79 passed**。
+> 编码约定（含"哪些地方改了不会报错但结果会错"）见根目录 `CLAUDE.md`。
+>
+> **本次核对相对 2026-12-07 稿的主要修正**：数据库迁移改为 Alembic（§3.3/§21/§23）；仪表盘由双重轮询改为 SSE 推送（§1/§18/§20）；新增 `GET /api/trading/positions`、`GET /api/stream`、`klines?with_markers`（§19）；mock 模式启动即生成 500 根种子 K 线（§4）；交易链路与新闻源/告警全部 `trust_env=False`（§13/§14/§15.6/§17）；流水页四 Tab → 五 Tab（§20）；测试 55 → 78，新增 ruff/eslint/CI（§23）；`SECRETS_MASTER_KEY` 已删除（§22.5）；新增缺口 G-26（策略代码两份副本）（§24）。
+>
+> **2026-12-10 追加**：仪表盘事件流改为中文时间线并合并重复事件、附研判结果（`overview.recent_decisions`，§18/§19/§20）；测试 78 → 79（§23）。
 
 ### 状态图例
 
@@ -62,13 +69,14 @@
 
 | 项 | 实况 |
 | --- | --- |
-| 后端 | Python 3.11+ / FastAPI / SQLAlchemy(async) / SQLite(WAL) / httpx / gate-ws / openai SDK / pandas+numpy |
+| 后端 | Python 3.11+ / FastAPI / SQLAlchemy(async) / Alembic / SQLite(WAL) / httpx / gate-ws / openai SDK / pandas+numpy |
 | 前端 | React + Vite + TypeScript + Ant Design + lightweight-charts |
+| 实时通道 | 仪表盘走 **SSE**（`GET /api/stream`，Gate 后端）；黄金后端无该端点，仍 5s 轮询 |
 | 进程模型 | 单进程多 asyncio 任务，无外部队列 |
 | 网络 | 仅绑定 `127.0.0.1:8000`（`bind_host` 非本机拒绝启动）；前端 `127.0.0.1:5173`；CORS 白名单仅这两个源 |
 | 单实例 | 文件锁 `%LOCALAPPDATA%\gate-ai-trader\instance.lock`，重复启动直接退出 |
 | 守护 | `watchdog.ps1`（计划任务每分钟）检查 `watchdog.heartbeat`，超 60s 未更新则重启 |
-| 启动脚本 | `start-backend.ps1` / `start-frontend.ps1` |
+| 启动脚本 | `start-all.ps1` / `stop-all.ps1`（一键，默认后台无窗口）；单独调试用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1` |
 
 ### 1.1 后台常驻任务
 
@@ -84,7 +92,8 @@
 | `watchdog_hb` | 15s | 写心跳、检查 NewsIntel Runtime、必要时重同步时钟 |
 | `news_intel_runtime` | 5s | 日历→窗口、COOLDOWN、lease、确认数据、归档 |
 | `notifier_daily` | 每日 08:00 | 日报 |
-| `gate write worker` | 队列 | 串行下单/撤单，限速 + 429 退避 |
+| `gate write worker` | 队列 | 串行下单/撤单，限速 + 429 退避；由 `ensure_worker()` 按事件循环重建，shutdown 时 `stop_worker()` 收尾 |
+| SSE 快照流（按浏览器连接，非全局任务） | 1s 检查签名、≤5s 强制推帧、20s 心跳注释 | 推送 `{overview, ready}`；`EventSource` 自带重连 |
 
 ---
 
@@ -135,11 +144,14 @@
 ### 3.1 启动顺序（`main.py lifespan`）
 
 ```
-bind_host 校验 → 实例文件锁 → Gate 字段映射自检 → init_db(建表+补列)
+bind_host 校验 → 实例文件锁 → Gate 字段映射自检
+→ init_db：Alembic 升级到 head（老库先 stamp baseline）→ PRAGMA journal_mode=WAL（AUTOCOMMIT，不得在事务内）
 → boot_stage=BOOTING；TimeSync 校准（偏移>30s 且非DRY_RUN → CLOCK_SKEW 退出）
 → Gate 签名健康检查 → 启动 Notifier / MarketFeed / PrivateFeed / StopMonitor / Orchestrator / NewsIntelRuntime
 → 启动对账 Reconciler.run(BOOT) → 判定 READY
 ```
+
+关闭顺序：停 stop_monitor / private_feed / market_feed → `gate_client.stop_worker()` → notifier → 释放实例锁。
 
 | 判定 | 结果 |
 | --- | --- |
@@ -155,7 +167,9 @@ bind_host 校验 → 实例文件锁 → Gate 字段映射自检 → init_db(建
 
 ### 3.3 其它保障
 
-- ✅ 数据库迁移：`create_all` + `_COLUMN_MIGRATIONS` 缺列补列（无 Alembic）。
+- ✅ 数据库迁移：**Alembic**（`backend/alembic/`，`init_db()` 启动时自动 `upgrade head`）。空库直接建；pre-Alembic 老库（有表无 `alembic_version`）自动 `stamp 5fad1b19ab96` 后升级；已纳管库直接升级。基线 `5fad1b19ab96`（v1.0.8 结构）+ `9f0f32b973b3`（回填并把 36 个历史 `ALTER` 列收紧为 `NOT NULL`）。原 `create_all` + `_COLUMN_MIGRATIONS` 已删除。
+- ⚠️ 改 `models.py` 忘建迁移会**测试失败**：`tests/unit/test_alembic_migrations.py` 跑 `alembic check`。`alembic/env.py` 已开 `render_as_batch=True`（SQLite 改列/删列走重建表）；`backend/alembic.ini` 只能写纯 ASCII（Windows 下按 GBK 读，中文/破折号直接 `UnicodeDecodeError`）。
+- ✅ 全新库启动不再因 WAL 报错：`PRAGMA journal_mode=WAL` 走 AUTOCOMMIT 连接，不能包在事务里。
 - ✅ 内存态（K 线、`hard_stops`）重启后靠对账与持仓表重建。
 
 ---
@@ -164,7 +178,7 @@ bind_host 校验 → 实例文件锁 → Gate 字段映射自检 → init_db(建
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| Mock 随机游走行情 | ✅ | `mock_market=true`，`market_source=mock` |
+| Mock 随机游走行情 | ✅ | `mock_market=true`，`market_source=mock`；启动即按当前价位生成 **500 根种子 K 线**（确定性随机、仅 mock），仪表盘与策略评估立刻有历史 |
 | Gate 公有 WS（ticker + K 线） | 🧪 | 测试网地址 `wss://ws-testnet.gate.com/v4/ws/futures/usdt`（显式传 host，见 `gate_endpoints.py`） |
 | 订阅币种 | ✅ | `allowed_symbols_json`（默认 BTC/ETH/SOL_USDT），最多 8 个 |
 | K 线周期 | ✅ | 本地聚合 `5m/15m/1h/4h`；内存 `deque(maxlen=500)` |
@@ -172,7 +186,7 @@ bind_host 校验 → 实例文件锁 → Gate 字段映射自检 → init_db(建
 | WS 断线降级 | ⚠️ | 静默 >30s → P1 `WS_DISCONNECT` + 降级 REST；但 `_tick_rest` 不真正取价，价格冻结很快被判过期（G-12） |
 | 信号触发 | ⚠️ | 周期边界后 2s 内评估，边界外 2% 概率抽样；去重键 `strategy:symbol:tf:最后K线ts:方向`，窗口 1s（G-14） |
 | 事件队列 | ✅ | 容量 1000；满时 `STOP/CLOSE/KILL` 可挤掉最旧普通事件 |
-| K 线历史回填 | ❌ | 重启后需重新累积 ≥40 根才评估（G-11） |
+| K 线历史回填 | ⚠️ | mock 模式有 500 根种子历史；**真实 WS 无回填**，重启后需重新累积 ≥40 根才评估（G-11） |
 
 ---
 
@@ -370,6 +384,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ```
 
 - ✅ 每 symbol 串行（`symbol_locks`）；所有分支写 `audit_logs`；编排器内部异常落审计 `ORCH_ERROR:<类型>`。
+- ✅ `_handle_event` 已按阶段拆分（行为不变）：入口 403 行负责 STOP 分流 / 取信号 / 各早退分支，`_apply_ai_filter` 负责 AI 预算/节流/并发/judge，`_execute_entry` 负责意图落库→下单→成交/ACK/失败结算；新增阶段继续"只移动、不顺手改逻辑"。
 
 ### 9.2 订单形态
 
@@ -408,7 +423,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 
 ## 10. 本地止损 / 止盈监控（StopMonitor）
 
-- ✅ **双通道**：通道 A = 总线 WS 标记价/最新价；通道 B = 每 1s REST 轮询（DRY_RUN/mock 用总线价代替）；取**最保守价**（LONG 取最小、SHORT 取最大；止盈需所有价源一致）。
+- ✅ **双通道**：通道 A = 总线 WS 标记价/最新价；通道 B = 每 1s 独立轮询（DRY_RUN/mock 用总线价代替；非 mock 时优先用本地最新价，仅在缺失时才查交易所持仓 `mark_price`，避免每 tick 一次请求）；取**最保守价**（LONG 取最小、SHORT 取最大；止盈需所有价源一致）。
 - ✅ 触发后置 `one_shot` 并发 `STOP` 事件（去重键含 position_id/止损价/版本），由编排器 `_handle_fast_stop` 处理：持仓置 `CLOSING` → reduce-only 市价 IOC → 成功 `CLOSED`；失败 `RECONCILIATION_REQUIRED`；审计 `LOCAL_STOP_TRIGGERED`/`LOCAL_TP_TRIGGERED`。
 - ✅ 每持仓平仓 `close_intent_locks` 互斥，防与手动平仓冲突。
 - ✅ 行情过期只禁开仓，不影响止损监控。
@@ -481,6 +496,8 @@ qty         = floor(raw_qty / qty_step) × qty_step
 | 功能禁用 | ✅ | 禁用项抛 `FeatureDisabledError` |
 | 范围 | ⚠️ | 仅 `/futures/usdt/*`，无现货 |
 | 字段核对 | ✅ | `python -m scripts.verify_gate_fields --mode LIVE|TESTNET`（只读） |
+| 出站网络 | ✅ | 所有 httpx 调用强制 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）不得接管/打断交易链路 |
+| 写 worker 生命周期 | ✅ | `ensure_worker()` 检查 `_worker_task` 是否 `done()` 后重建（不用布尔标志，避免换事件循环后请求永久挂起）；`stop_worker()` 在 shutdown 与测试收尾中调用 |
 
 **条件单 `auto_size` 核对**：`GET /api/trading/auto-size-checklist`（6 项清单）、`POST /api/trading/auto-size-probe`（payload 预览；TESTNET 下可真实探测；LIVE 一律拒绝）。⚠️ 核对状态不持久化、不作为 LIVE 放行门槛（G-16）。
 
@@ -489,6 +506,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ## 14. 时间同步（TimeSync）
 
 - ✅ 以 Gate 服务器时间计算偏移 `offset_ms = 本地 − 服务器`，每小时由 watchdog 触发刷新。
+- ✅ 校时请求同样 `trust_env=False`（代理会引入额外延迟，甚至因 `NO_PROXY` 解析失败直接报错，使偏移检测静默失效）。
 - ✅ 三级：`NORMAL`(<5s) / `MONOTONIC`(5–30s) / `CRITICAL`(>30s)。
 - ✅ `MONOTONIC` 档用"最近校准点 + 单调时钟"推算，防墙钟跳变影响 NewsIntel；P2 告警。
 - ✅ `CRITICAL`：非 DRY_RUN 启动退出；运行中 NewsIntel 发 P0。
@@ -558,6 +576,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - ✅ 手动推入：本机 Token（`X-NewsIntel-Local-Token`，可轮换）+ Origin 须 127.0.0.1/localhost + 10 次/分限流。
 - ✅ Webhook：HMAC-SHA256（`timestamp.nonce.body`）、±300s、nonce 10 分钟防重放、body ≤64KB、60 次/分限流、常量时间比较、密钥可轮换；⚠️ 未配置密钥时允许无签名推送。
 - ✅ ETF 净流入（Farside 尽力而为解析，EOD，仅告警）；FedWatch 仅探活，均不参与决策。每 15 分钟轮询，源连续失败 3 次 `UNAVAILABLE`。
+- ✅ 4 个外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。FedWatch 抓 CME 页面会 403（反爬），属正常降级。
 
 ### 15.7 NewsIntel 设置（`PUT /api/news/settings`）
 
@@ -595,6 +614,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - 分级：P0（立即处理）/ P1 / P2。
 - 主要事件：`BOOT_RECONCILE_FAIL` `RECONCILE_DRIFT` `ORPHAN_POSITION` `ORPHAN_ADOPTED` `MISSING_STOP` `UNPROTECTED_TIMEOUT` `TP_ORDER_FAILED` `RESIDUAL_PROTECTION_ORDER` `SLIPPAGE_EXCEEDED` `WS_DISCONNECT` `PRIVATE_WS_DOWN` `AI_CIRCUIT` `MARGIN_AUTO_REDUCE` `MARGIN_MONITOR_ERROR` `LIQ_PRICE_UNKNOWN` `LIQ_ACTION_PENDING` `LIQ_LOCAL_DRIFT` `window.enter/exit/extended` `calendar.pre_alert` `news.high_severity` `news_intel.*` `trust.degraded` `lease.expired` `etf.flow_alert` `UNPROTECTED_ORDERS` `WINDOW_RECOVERY_FAILED` `DAILY_REPORT`。
 - ⚠️ Toast 仅剔除引号后拼入 PowerShell 脚本（G-19）。
+- ✅ Webhook 推送同样 `trust_env=False`：代理配置不当会让告警静默失败，比报"不可达"更危险。
 
 ---
 
@@ -604,6 +624,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | --- | --- |
 | `GET /health/live` | 存活 + 刷新 watchdog 心跳 |
 | `GET /health/ready` | 就绪总览 |
+| `GET /api/stream` | SSE 实时快照：`snapshot` 事件携带 `{overview, ready}`；内存签名变化时立即推、至少每 5s 一帧、20s 心跳；交易所权益缓存 15s |
 | `GET /api/metrics/positions` | 活跃持仓、止损版本、保护单 id |
 | `GET /api/metrics/latency` | 行情延迟、通道心跳、时钟偏移 |
 | `GET /api/metrics/ai` | 供应商/模型/用量/熔断/失败 |
@@ -612,7 +633,17 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | `GET /api/metrics/news-intel` | `blocks_total, cancels_total, cancel_latency_ms, cancel_fail_total, unknown_order_ratio, foreign_order_total, takeover_total, reduce_stuck_total, tighten_rollback_total, runtime_restart_total, lease_expired_total, recovery_fail_total, blocked_manual_open_total, window_duration_total, cooldown_total, source_failures, clock_tier` |
 | `GET /api/metrics/strategy/{id}` | 策略汇总 + 最近 10 条回测指标 |
 
-运维：`start-backend.ps1`、`start-frontend.ps1`、`watchdog.ps1`；灾难演练（杀进程重启核对对账与止损恢复、断行情 WS 观察降级、急停后重启仍生效）。
+- ✅ `build_overview()` / `build_ready()` 统一由 `app/core/snapshot.py` 提供，`/api/trading/overview`、`/health/ready` 与 `/api/stream` 共用——改字段只改一处。
+- ✅ `overview.recent_decisions`：最近 20 条 `audit_logs` 摘要（`final_action`、`risk_reason`、`ai_reasoning` 截断 200 字、epoch `ts`），随快照一起推、不新增接口也不新增轮询；仅供事件流显示「信号后来怎么了」，是只读展示字段。
+- ✅ 仪表盘不再双重轮询：原先 App 壳层 + 总览页各 5s 拉一次 overview（Testnet/Live 下每次都带一次签名 `GET /futures/usdt/accounts`），现在由壳层持有单条 SSE 订阅，经 `SnapshotContext` 分发给各页面。
+
+运维：`start-all.ps1` / `stop-all.ps1`（默认后台，日志在 `.run\logs\`）、单独调试用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1`、`watchdog.ps1`；灾难演练（杀进程重启核对对账与止损恢复、断行情 WS 观察降级、急停后重启仍生效）。
+
+数据库运维：
+
+- 迁移：`python -m alembic revision --autogenerate -m "..."` → 检查 → `upgrade head`；`alembic check` 校验模型与库是否漂移。
+- 重置交易历史：`python -m scripts.reset_trading_data`（默认干跑，`--yes` 才删，自动备份到 `data/backups/`，可用 `--keep-news`），保留 API Key / 执行模式 / 阈值 / 策略定义 / 新闻日历。
+- ⚠️ **备份不要复制 `.db` 文件**：WAL 模式下新数据还在 `-wal` 里，必须用 `sqlite3` 的 `backup()`（脚本已如此）；且 `backend/data/` 内含明文密钥。
 
 ---
 
@@ -620,7 +651,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 统一返回 `ApiResponse{request_id, ok, error_code, message, data}`。
 
-**交易 `/api/trading`**：`GET overview`（含持仓 `liq`）· `GET klines` · `GET orders`（分页+多条件筛选）· `GET reconcile-runs` · `GET alerts` · `GET audit-logs` · `POST positions/{id}/close` · `POST kill-switch` · `POST reset-drawdown` · `GET auto-size-checklist` · `POST auto-size-probe`
+**交易 `/api/trading`**：`GET overview`（含持仓 `liq`、`recent_decisions` 最近 20 条决策摘要）· `GET klines`（`with_markers=true` 附带成交标记；按当前 `execution_mode` 过滤、跳过无价成交）· `GET positions`（仓位历史，分页 + `status` 筛选，含 `close_reason`/`realized_pnl`）· `GET orders`（分页+多条件筛选）· `GET reconcile-runs` · `GET alerts` · `GET audit-logs` · `POST positions/{id}/close` · `POST kill-switch` · `POST reset-drawdown` · `GET auto-size-checklist` · `POST auto-size-probe`
 
 **策略 `/api/strategies`**：`GET ""` · `POST ""` · `PUT /{id}` · `DELETE /{id}` · `POST /{id}/toggle` · `POST /{id}/run-once` · `GET /runs/{run_id}` · `POST /{id}/backtest` · `GET /{id}/metrics`；另 `GET /api/runs/{run_id}`
 
@@ -628,20 +659,22 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 **消息面 `/api/news`**：`GET state / calendar / week-summary / feed / confirm / windows/active / trust / settings / review-queue` · `PUT settings` · `POST settings/webhook-secret/rotate` · `POST settings/manual-token/rotate` · `POST review-queue/{id}` · `POST events` · `POST windows/{id}/release` · `POST calendar/import` · `POST calendar/seed-templates` · `POST feed/manual` · `POST webhook/ingest`
 
-**健康/指标**：见 §18。
+**健康/指标/实时**：见 §18（含 `GET /api/stream` SSE）。
 
 ---
 
 ## 20. 前端页面功能
 
-**全局框架**：左侧菜单（交易总览 / 策略管理 / 消息情报 / 流水审计 / 系统设置）；顶栏状态标签（模式、行情源、Feed 延迟、编排器、Gate 状态、Ready 阶段、对账、私有 WS、AI 熔断/预算耗尽、News 阶段/信任度、**距强平**）+ 右上角 Kill Switch；每 5s 轮询。
+**全局框架**：左侧菜单（交易总览 / 策略管理 / 消息情报 / 流水审计 / 系统设置）；顶栏状态标签（模式、行情源、Feed 延迟、编排器、Gate 状态、Ready 阶段、对账、私有 WS、AI 熔断/预算耗尽、News 阶段/信任度、**距强平**）+ 右上角 Kill Switch。
+
+**数据获取**：Gate 通道由顶栏壳层持有一条 SSE 订阅（`GET /api/stream`），经 `SnapshotContext` 分发给各页面，页面内不再自己轮询 overview；黄金通道（`:8001` 无 SSE 端点）仍 5s 轮询，且标签页隐藏时跳过。
 
 | 页面 | 功能 |
 | --- | --- |
-| **交易总览** `/` | 权益/今日盈亏、策略运行数、今日触发/拦截、敞口占比；K 线图（BTC/ETH/SOL，固定 15m，成交标记）；事件流；活跃持仓表（方向/数量/开仓价/标记价/止损/止盈/保证金模式/保证金/止损版本/杠杆/浮盈亏/**强平价与距离**）+ 手动市价平仓 |
+| **交易总览** `/` | 权益/今日盈亏、策略运行数、今日触发/拦截、敞口占比；K 线图（币种下拉，15m；成交以买卖箭头标在所属 K 线上，按 `execution_mode` 过滤且跳过无价成交；每 30s 刷新且不重置缩放）；**交易事件流**（中文时间线：一句话说明发生了什么 + 时间/价格/策略/持仓标签；相同事件合并为一行并标「重复 N 次」；按 `recent_decisions` 显示「结果：已下单 / AI 否决 / 风控拦截 / 本地止损已平仓」及决策时间，按「币种 + 事件时间窗」匹配审计记录、匹配不到就不显示；可按信号/平仓/手动筛选，原始 JSON 一键展开；黄金通道无事件源显示空状态）；活跃持仓表（方向/数量/开仓价/标记价/止损/止盈/保证金模式/保证金/止损版本/杠杆/浮盈亏/**强平价与距离**）+ 手动市价平仓 |
 | **策略管理** `/strategies` | 列表（版本、类型、AI 开关、最新回测 PF/DD/n）；三步抽屉新建/编辑；启停、试运行、回测、事件窗对比、指标、归档 |
-| **消息情报** `/news` | 阶段/信任/时钟/lease/窗口标签；刷新模板、手动创建事件、导入 CSV；日历、快讯 + 粘贴入库、复核队列；风控姿态 + 活动窗口 + 人工解除；确认数据；数据源健康；NewsIntel 设置（含 Webhook 密钥/Token 轮换，危险项二次确认） |
-| **流水审计** `/logs` | 四 Tab：委托与成交、AI 研判与风控审计（含决策快照）、对账记录、告警；各取最近 50 条 |
+| **消息情报** `/news` | 阶段/信任/时钟/lease/窗口标签；刷新模板、手动创建事件、导入 CSV；日历、快讯 + 粘贴入库、复核队列；风控姿态 + 活动窗口 + 人工解除；确认数据；数据源健康；NewsIntel 设置（含 Webhook 密钥/Token 轮换，危险项二次确认）。数据 15s 轮询，标签页隐藏时暂停 |
+| **流水审计** `/logs` | 五 Tab：委托与成交、**仓位记录**（含开仓/平仓价、已实现盈亏、平仓原因、执行模式，`UNKNOWN_LEGACY` 表示历史行无原因）、AI 研判与风控审计（含决策快照）、对账记录、告警；各取最近 50 条 |
 | **系统设置** `/settings` | 八张卡：① 交易模式与行情源（CONFIRM LIVE）② 全局硬风控红线 ③ **强平距离防护** ④ AI 调用预算 ⑤ Gate 写入限流与优先级 ⑥ AI 供应商与 Gate 连接（含测试按钮）⑦ 告警配置 ⑧ 条件单 auto_size Testnet 核对 |
 
 前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 部分参数、审计分页/筛选/导出（G-17）。
@@ -655,10 +688,11 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | 业务核心 | `strategies` `positions` `trade_orders` `trade_fills` `order_intents` `position_stops` `strategy_runs` |
 | 审计/告警 | `audit_logs` `alerts` `reconciliation_runs` `strategy_metrics` |
 | 配置 | `system_settings`（单行，含全部系统参数与密钥） |
+| 迁移 | `alembic_version`（当前 head；建表/改列不再靠启动时 `create_all`） |
 | 消息面 | `ni_calendar_events` `ni_window_state` `ni_constraint_snapshots` `ni_news_items` `ni_confirm_metrics` `ni_source_health` `ni_settings` `ni_raw_payload` `ni_reduce_progress` `ni_nonce` `ni_order_class` |
 
 - 关键字段：`Position.pos_margin_mode`（cross/isolated）、`Position.leverage`、`protection_order_id`、`take_profit_order_id`、`stop_version`；`TradeOrder.protection_json`、`realized_pnl`、`requested_quantity`、`cancel_reason`。
-- ⚠️ 密钥列名 `*_enc` 但**明文存储**，`SECRETS_MASTER_KEY` 💤（G-21）。
+- ⚠️ 密钥列名 `*_enc` 但**明文存储**——已确认的设计决定（本机单用户、只监听 `127.0.0.1`、本地 SQLite），`SECRETS_MASTER_KEY` 配置项已删除。字段命名仅为历史遗留，**不得对外声称已加密**；写入原文、读出只给掩码（G-21）。
 
 ---
 
@@ -666,7 +700,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ### 22.1 交易与硬风控
 
-`account_equity_usdt`(10000；非 DRY_RUN 对账时用交易所余额覆盖) · `max_open_positions`(3) · `max_position_notional_pct`(0.25) · `max_total_notional_pct`(0.5) · `max_exposure_multiple`(3) · `max_leverage`(5) · `cooldown_seconds`(900) · `max_orders_per_day`(100) · `max_open_orders`(20) · `daily_loss_limit_pct`(5%) · `strategy_daily_loss_pct`(3%) · `daily_max_loss_usdt`(300) · `consecutive_loss_pause_count/hours`(4/4) · `max_consecutive_losses`(5) · `max_unrealized_loss_usdt`(200) · `max_drawdown_pct`(15%) · `max_price_deviation_pct`(1%) · `min_notional_usdt`(5) · `min/max_stop_distance_pct`(0.3%/5%) · `funding_rate_max`(0.1%) · `funding_adverse_window_minutes`(15) · `max_expected_funding_cost_pct_of_risk_budget`(10%) · `block_on_stale_funding_data`(true) · `max_unprotected_ms`(3000) · `open_limit_timeout_seconds`(15) · `max_market_data_age_ms`(3000) · `max_slippage_pct`(0.5%，平仓滑点监控) · `reconcile_interval_seconds`(60) · `dashboard_poll_interval_seconds`(5) · `trading_day_timezone`(Asia/Shanghai) · `auto_flatten_on_drift`(false) · `alert_webhook_url` / `alert_silence_seconds`(300)
+`account_equity_usdt`(10000；非 DRY_RUN 对账时用交易所余额覆盖) · `max_open_positions`(3) · `max_position_notional_pct`(0.25) · `max_total_notional_pct`(0.5) · `max_exposure_multiple`(3) · `max_leverage`(5) · `cooldown_seconds`(900) · `max_orders_per_day`(100) · `max_open_orders`(20) · `daily_loss_limit_pct`(5%) · `strategy_daily_loss_pct`(3%) · `daily_max_loss_usdt`(300) · `consecutive_loss_pause_count/hours`(4/4) · `max_consecutive_losses`(5) · `max_unrealized_loss_usdt`(200) · `max_drawdown_pct`(15%) · `max_price_deviation_pct`(1%) · `min_notional_usdt`(5) · `min/max_stop_distance_pct`(0.3%/5%) · `funding_rate_max`(0.1%) · `funding_adverse_window_minutes`(15) · `max_expected_funding_cost_pct_of_risk_budget`(10%) · `block_on_stale_funding_data`(true) · `max_unprotected_ms`(3000) · `open_limit_timeout_seconds`(15) · `max_market_data_age_ms`(3000) · `max_slippage_pct`(0.5%，平仓滑点监控) · `reconcile_interval_seconds`(60) · `dashboard_poll_interval_seconds`(5, 💤 字段仍回传，但 Gate 走 SSE、黄金固定 5s，前端已不读此值) · `trading_day_timezone`(Asia/Shanghai) · `auto_flatten_on_drift`(false) · `alert_webhook_url` / `alert_silence_seconds`(300)
 
 ### 22.2 保证金与强平防护
 
@@ -694,13 +728,17 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ### 22.5 环境变量（`.env`）
 
-`BIND_HOST`、`BIND_PORT`、`DATABASE_URL`、`APP_DATA_DIR`；`SECRETS_MASTER_KEY` 💤。
+`BIND_HOST`、`BIND_PORT`、`DATABASE_URL`、`APP_DATA_DIR`。
+
+> `SECRETS_MASTER_KEY` **已移除**：它零引用且名字误导。密钥、供应商配置等仍在系统设置界面里配（密钥为明文存储，见 G-21）。
 
 ---
 
 ## 23. 脚本与测试
 
-### 23.1 自动化测试（`backend/tests`，pytest，当前 **55 passed**）
+### 23.1 自动化测试（`backend/tests`，pytest，当前 **79 passed**）
+
+`tests/conftest.py` 有 autouse fixture，每个用例前后调 `bus.reset()`（全局单例隔离，避免用例顺序依赖）。
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -710,9 +748,15 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | `unit/test_liq_guard.py` | 强平价/`Q_max`/反推杠杆/混合账户权益/`from_exchange` 保证金 |
 | `unit/test_tier1_safety.py` | UNKNOWN 接管、watchdog 重启、release 后不重进、reduce_stuck、**部分成交记账** |
 | `unit/test_tighten_rollback.py` | tighten 超时回滚与故障注入 |
+| `unit/test_order_fill_report.py` | 下单回报解析（Gate `size` 带符号、market IOC 的 `finished`/`left`/`finish_as` 判定） |
+| `unit/test_position_mode_and_liq.py` | 持仓模式解析（逐仓 + 全仓限额共存时不得误判） |
+| `unit/test_orchestrator_event_flow.py` | `_handle_event` 各早退分支与 happy path 的可观测结果（只断言落库状态，拆函数后依然有效） |
+| `unit/test_snapshot_stream.py` | SSE 快照：不重复拉交易所（权益缓存）、`status_signature()` 在急停/对账/强平级别变化时确实变化、`overview.recent_decisions` 只取最近 20 条且倒序（事件流结果行的来源） |
+| `unit/test_alembic_migrations.py` | 空库升级到 head 与 `models.py` 零漂移；`run_migrations_sync()` 幂等；老库自动 stamp + 升级不丢数据；`downgrade base` 可往返 |
+| `unit/test_shared_bus_reset.py` | `bus.reset()` 逐字段回归（防状态泄漏） |
 | `chaos/test_chaos_matrix.py`、`chaos/test_idempotency.py` | 混沌矩阵与幂等 |
 
-运行：`cd backend; .\.venv\Scripts\python -m pytest -q`。
+运行：`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q`。
 
 ### 23.2 脚本（`backend/scripts`）
 
@@ -725,6 +769,13 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | `testnet_mixed_margin_probe.py` | 全仓+逐仓混合账户强平价 |
 | `testnet_liq_probe.py` `testnet_cross_probe.py` `testnet_multi_cross_probe.py` `testnet_isolated_short_probe.py` `testnet_short_mixed_probe.py` `testnet_qmax_probe.py` `testnet_qmax_multi_probe.py` `testnet_close_other_probe.py` `testnet_partial_open_probe.py` `testnet_partial_close_probe.py` | 强平/全仓/逐仓/部分成交等专项探测 |
 | `smoke_followups.py` | 冒烟 |
+| `reset_trading_data.py` | 重置交易历史（默认干跑；`--yes` 才删，自动 `sqlite3.backup()` 到 `data/backups/`，`--keep-news` 保留 NewsIntel 抓取表）——保留 API Key / 执行模式 / 阈值 / 策略 / 日历 |
+
+### 23.3 工具链与 CI（`.github/workflows/ci.yml`）
+
+- 后端：`ruff check app tests scripts`（`backend/ruff.toml`，`line-length=120`，规则集刻意收窄）+ `python -m pytest tests/unit tests/chaos -q`；CI 会先跑一次 `init_db()`（同时验证全新库安装路径）。
+- 前端：`npx tsc -b --noEmit` + `npx eslint src` + `npm run build`；本地脚本 `npm run lint / typecheck / build / format`。
+- 未接入：`ruff format` 与 prettier 不进 CI（不强制格式化），无 git hook，靠 CI 拦。
 
 ---
 
@@ -747,11 +798,12 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | G-17 | 前端覆盖不全（参数编辑器、分页/筛选/导出） | 部分能力需直接调 API |
 | G-19 | Toast 注入面 | 外部标题进入告警文案 |
 | G-20 | 手动事件时区固定 UTC | 易误填 |
-| G-21 | 密钥明文入库 | 威胁模型为本机单用户 |
+| G-21 | 密钥明文入库（**已确认的设计决定**，不是 bug） | `*_enc` 字段名仅历史遗留；备份/网盘同步/截屏/本机恶意软件可能带走明文 |
 | G-22 | 无登录/鉴权（`feed/manual` 除外） | 同机进程可调用高危接口 |
 | G-23 | AI 费用固定单价估算 | 预算仅粗略限流 |
 | G-24 | 无外部指标持久化/可视化 | — |
-| G-25 | 无 Alembic、无数据库备份 | WAL 持续增长 |
+| G-25 | 无定时备份/无备份自动化（**Alembic 已接入**，手写 `_COLUMN_MIGRATIONS` 已删） | 只能手工跑备份；复制 `.db` 会丢 WAL 未合并写入，必须用 `sqlite3.backup()` |
+| G-26 | 策略数学代码有两份副本：`app/core/indicators.py` 与 `strategy_engine.py` 在 `backend/` 和 `gold-backend/` 逐字节相同 | 只改一边**不会报错**，只会让 Gate 与黄金用同一份 `params_json` 算出不同信号；改前用 `diff` 核对 |
 | G-27 | 内存状态重启即丢（K 线、释放守卫、takeover、AI 节流时间戳） | 需对账重建 |
 
 ### 24.2 强平防护专项的未验证/待办
@@ -765,6 +817,8 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 2. 重启后端以加载最新代码（旧进程仍运行旧逻辑）。
 3. 若曾在对话/聊天中粘贴过 API Key，建议删除并重建。
 4. 评估 LIVE 前是否补 G-21/G-22（密钥加密、接口鉴权）。
+5. 历史数据脏了先跑 `scripts/reset_trading_data.py`（先干跑），**不要删库重建**（会连密钥和新闻日历一起丢）。
+6. 备份 `backend/data/` 前确认用 `sqlite3.backup()`，并意识到备份里含明文密钥。
 
 ---
 
@@ -787,4 +841,6 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | 回测 | ✅ | 不模拟强平 |
 | 告警/日报 | ✅ | Toast + Webhook |
 | 前端 | ✅（5 页） | 部分后端能力无界面 |
-| 鉴权/密钥加密 | ❌ | 本机单用户假设 |
+| 前端实时通道 | ✅ | Gate 走 SSE（`/api/stream`）；黄金通道仍轮询（无 SSE 端点） |
+| 工程化（迁移/工具链/CI） | ✅ | Alembic + ruff + eslint/tsc + GitHub Actions；`ruff format`/prettier 未进 CI（不强制格式化），无 git hook |
+| 鉴权/密钥加密 | ❌ | 本机单用户假设；密钥明文（G-21，已确认的设计决定） |

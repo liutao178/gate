@@ -24,7 +24,7 @@ from sqlalchemy.pool import StaticPool
 from app.core import snapshot as snap_mod
 from app.core.shared_bus import bus
 from app.core.snapshot import build_overview, build_ready, reset_equity_cache, status_signature
-from app.models import Base, SystemSetting
+from app.models import AuditLog, Base, SystemSetting
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +86,34 @@ async def test_ready_shape_is_stable():
 
         for key in ("trading_ready", "boot_stage", "kill_switch", "gate", "channels"):
             assert key in data, key
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_overview_ships_recent_decisions_for_the_event_feed():
+    """The event feed shows what became of a signal (`AI_REJECTED` / `RISK_REJECTED` / ...).
+
+    Those outcomes only exist in `audit_logs`, so the snapshot carries the newest 20 rows,
+    newest first, with an epoch timestamp the UI can match against the in-memory event feed.
+    """
+    engine, Session = await _session()
+    try:
+        async with Session() as s:
+            s.add(SystemSetting(execution_mode="DRY_RUN", mock_market=True))
+            for i in range(25):
+                s.add(AuditLog(symbol="ETH_USDT", final_action=f"ACTION_{i}", ai_reasoning="x" * 500))
+            await s.commit()
+
+            data = await build_overview(s)
+
+        decisions = data["recent_decisions"]
+        assert len(decisions) == 20
+        assert decisions[0]["final_action"] == "ACTION_24"  # newest first
+        assert decisions[-1]["final_action"] == "ACTION_5"
+        assert decisions[0]["symbol"] == "ETH_USDT"
+        assert decisions[0]["ts"] > 0
+        assert len(decisions[0]["ai_reasoning"]) == 200  # truncated, not a full prompt dump
     finally:
         await engine.dispose()
 

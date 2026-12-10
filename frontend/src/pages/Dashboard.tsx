@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Card, Col, Progress, Row, Select, Space, Table, Tag, Timeline, Typography, Button, message, Alert } from "antd";
+import { Card, Col, Progress, Row, Select, Space, Table, Tag, Typography, Button, message, Alert } from "antd";
 import { createChart, type IChartApi } from "lightweight-charts";
 import { closePosition, getKlines } from "../api/client";
+import EventStream from "../components/EventStream";
 import { useSnapshot } from "../state/SnapshotContext";
 import { useVenue } from "../venue/VenueContext";
 
@@ -119,6 +120,8 @@ export default function Dashboard() {
   }, [symbol]);
 
   const events = overview?.channels?.recent_events || [];
+  // Audit rows ship with the snapshot so the feed can show what became of each signal.
+  const decisions = overview?.recent_decisions || [];
 
   return (
     <div className="page-wrap">
@@ -173,27 +176,7 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col span={8}>
-          <Card title="事件流" styles={{ body: { maxHeight: 400, overflow: "auto" } }}>
-            <Timeline
-              items={events.map((e: any) => ({
-                color:
-                  e.event_type === "STOP"
-                    ? "red"
-                    : e.source === "STRATEGY_SIGNAL"
-                      ? "blue"
-                      : "gray",
-                children: (
-                  <div>
-                    <Tag>{e.event_type}</Tag>
-                    <Tag color="processing">{e.source}</Tag>
-                    <div>
-                      {e.symbol} · strategy={e.strategy_id ?? "-"}
-                    </div>
-                  </div>
-                ),
-              }))}
-            />
-          </Card>
+          <EventStream events={events} decisions={decisions} isGold={isGold} />
         </Col>
       </Row>
 

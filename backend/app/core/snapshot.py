@@ -7,6 +7,7 @@ exchange-equity cache below instead of hitting Gate on every push.
 
 from __future__ import annotations
 
+import calendar
 import time
 from decimal import Decimal
 from typing import Any
@@ -43,6 +44,28 @@ async def _exchange_equity(settings: Any) -> Decimal | None:
     return value
 
 
+def _decision_out(a: AuditLog) -> dict[str, Any]:
+    """One compact decision row for the dashboard feed.
+
+    The event feed only knows that a signal *happened*; what became of it lives in `audit_logs`.
+    Shipped alongside the snapshot so the UI can answer "why is nothing being opened?" without
+    a second endpoint. Read-only and bounded (last 20 rows, AI text truncated).
+    """
+    created = a.created_at
+    return {
+        "id": a.id,
+        "symbol": a.symbol,
+        "strategy_id": a.strategy_id,
+        "trigger_source": a.trigger_source,
+        "signal_direction": a.signal_direction,
+        "final_action": a.final_action,
+        "ai_approved": a.ai_approved,
+        "risk_reason": a.risk_reason,
+        "ai_reasoning": (a.ai_reasoning or "")[:200] or None,
+        "ts": calendar.timegm(created.utctimetuple()) + created.microsecond / 1_000_000,
+    }
+
+
 async def build_overview(db: AsyncSession) -> dict[str, Any]:
     """Dashboard payload. Returned as-is by `/api/trading/overview` and pushed over SSE."""
     settings = await get_system_settings(db)
@@ -66,6 +89,9 @@ async def build_overview(db: AsyncSession) -> dict[str, Any]:
     day_pnl = await db.scalar(
         select(func.coalesce(func.sum(TradeOrder.realized_pnl), 0)).where(TradeOrder.created_at >= today)
     )
+    recent_decisions = (
+        await db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(20))
+    ).all()
     pos_out = []
     exposure = Decimal("0")
     for p in positions:
@@ -150,6 +176,7 @@ async def build_overview(db: AsyncSession) -> dict[str, Any]:
             "window_id": bus.news_intel.get("window_id"),
         },
         "positions": pos_out,
+        "recent_decisions": [_decision_out(a) for a in recent_decisions],
         "poll_interval_seconds": settings.dashboard_poll_interval_seconds,
     }
 
