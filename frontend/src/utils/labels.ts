@@ -305,6 +305,25 @@ export const MARKET_TYPE_LABEL: LabelMap = {
   futures: "合约",
   spot: "现货",
   cfd: "差价合约",
+  forex: "外汇",
+};
+
+/** K 线周期。 */
+export const TIMEFRAME_LABEL: LabelMap = {
+  "1m": "1 分钟",
+  "5m": "5 分钟",
+  "15m": "15 分钟",
+  "30m": "30 分钟",
+  "1h": "1 小时",
+  "4h": "4 小时",
+  "1d": "1 天",
+};
+
+/** 条件单触发价类型（Gate `price_type` 0/1/2）。 */
+export const TRIGGER_PRICE_TYPE_LABEL: LabelMap = {
+  LAST: "最新成交价",
+  MARK: "标记价",
+  INDEX: "指数价",
 };
 
 /** 回测指标来源（`strategy_metrics.source`）。 */

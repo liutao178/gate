@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Button,
   Alert,
@@ -14,6 +14,7 @@ import {
   Tag,
   message,
   Steps,
+  Tooltip,
 } from "antd";
 import {
   createStrategy,
@@ -28,13 +29,46 @@ import {
   toggleStrategy,
   updateStrategy,
 } from "../api/client";
+import { QuestionCircleOutlined } from "@ant-design/icons";
 import { useVenue } from "../venue/useVenue";
-import { METRIC_SOURCE_LABEL, STRATEGY_TYPE_LABEL, label } from "../utils/labels";
+import {
+  MARKET_TYPE_LABEL,
+  METRIC_SOURCE_LABEL,
+  STRATEGY_TYPE_LABEL,
+  TIMEFRAME_LABEL,
+  TRIGGER_PRICE_TYPE_LABEL,
+  label,
+} from "../utils/labels";
 
 const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABEL).map(([value, label]) => ({
   value,
   label,
 }));
+
+/**
+ * 参数名后面的问号提示。
+ *
+ * 这些参数里有一半是「改一下结果就变、但不会报错」的类型（ATR 倍数、风险占比、触发价类型），
+ * 表单上只有名字没法判断该填多少，所以把语义、单位和影响写在提示里。
+ * 组件放在模块作用域，避免每次渲染重建（react-refresh / hooks 规则）。
+ */
+function Hint({ text }: { text: ReactNode }) {
+  return (
+    <Tooltip title={<div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 280 }}>{text}</div>}>
+      <QuestionCircleOutlined style={{ marginLeft: 4, color: "#8b9bb0", cursor: "help" }} />
+    </Tooltip>
+  );
+}
+
+/** 表单标签：中文名 + 问号提示。 */
+function labelHint(text: string, hint: ReactNode) {
+  return (
+    <span style={{ whiteSpace: "nowrap" }}>
+      {text}
+      <Hint text={hint} />
+    </span>
+  );
+}
 
 function emptyFormForVenue() {
   const gold = getVenue() === "gold";
@@ -418,70 +452,193 @@ export default function StrategyManager() {
               <Form.Item name="name" label="名称" rules={[{ required: true }]}>
                 <Input />
               </Form.Item>
-              <Form.Item name="strategy_type" label="策略类型">
+              <Form.Item
+                name="strategy_type"
+                label={labelHint(
+                  "策略类型",
+                  <div>
+                    <b>EMA 趋势回调</b>：价格回调到快线附近、且趋势一致时入场
+                    <br />
+                    <b>RSI 反转</b>：RSI 超买/超卖且价格触及布林轨时反向入场
+                    <br />
+                    <b>动态网格</b>：在网格上下沿分批入场
+                    <br />
+                    <b>自定义规则</b>：按 params_json 里的规则判断
+                  </div>,
+                )}
+              >
                 <Select options={STRATEGY_TYPE_OPTIONS} />
               </Form.Item>
-              <Form.Item name="market_type" label="市场">
+              <Form.Item
+                name="market_type"
+                label={labelHint(
+                  "市场",
+                  "合约支持双向与保护单；现货只做多，空头信号会被直接丢弃（spot_short_unsupported）。",
+                )}
+              >
                 <Select
                   options={
                     isGold
-                      ? [{ value: "cfd" }, { value: "forex" }]
-                      : [{ value: "futures" }, { value: "spot" }]
+                      ? [
+                          { value: "cfd", label: label(MARKET_TYPE_LABEL, "cfd") },
+                          { value: "forex", label: label(MARKET_TYPE_LABEL, "forex") },
+                        ]
+                      : [
+                          { value: "futures", label: label(MARKET_TYPE_LABEL, "futures") },
+                          { value: "spot", label: label(MARKET_TYPE_LABEL, "spot") },
+                        ]
                   }
                 />
               </Form.Item>
-              <Form.Item name="symbol" label="交易对">
+              <Form.Item
+                name="symbol"
+                label={labelHint("交易对", "策略只评估这一个标的；信号里的 symbol 必须与行情源一致，否则不会产生事件。")}
+              >
                 <Select
                   options={(isGold ? ["XAUUSD", "XAGUSD", "EURUSD"] : ["BTC_USDT", "ETH_USDT", "SOL_USDT"]).map(
                     (v) => ({ value: v }),
                   )}
                 />
               </Form.Item>
-              <Form.Item name="timeframe" label="周期">
-                <Select options={["5m", "15m", "1h", "4h"].map((v) => ({ value: v }))} />
+              <Form.Item
+                name="timeframe"
+                label={labelHint(
+                  "周期",
+                  "在这条周期的 K 线上评估信号。周期越长信号越少、噪声越低；越短越灵敏，但更容易被手续费和噪声吃掉。",
+                )}
+              >
+                <Select
+                  options={["5m", "15m", "1h", "4h"].map((v) => ({
+                    value: v,
+                    label: label(TIMEFRAME_LABEL, v),
+                  }))}
+                />
               </Form.Item>
             </>
           )}
           {step === 1 && (
             <>
-              <Form.Item name={["params_json", "ema_fast"]} label="EMA Fast">
+              <Form.Item
+                name={["params_json", "ema_fast"]}
+                label={labelHint(
+                  "EMA 快线周期",
+                  "指数移动平均的快线。回调策略要求价格回到快线附近才入场；数值越小越灵敏、信号越多。默认 20。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} />
               </Form.Item>
-              <Form.Item name={["params_json", "ema_slow"]} label="EMA Slow">
+              <Form.Item
+                name={["params_json", "ema_slow"]}
+                label={labelHint(
+                  "EMA 慢线周期",
+                  "用来判断大方向：快线在慢线上方只做多、下方只做空。默认 50，应大于快线周期。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} />
               </Form.Item>
-              <Form.Item name={["params_json", "atr_period"]} label="ATR Period">
+              <Form.Item
+                name={["params_json", "atr_period"]}
+                label={labelHint(
+                  "ATR 周期",
+                  "ATR（平均真实波幅）的统计长度，代表近期波动大小。止损/止盈距离都按 ATR 的倍数算，改它等于改止损止盈。默认 14。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} />
               </Form.Item>
-              <Form.Item name={["params_json", "sl_atr_mult"]} label="止损 ATR 倍数">
+              <Form.Item
+                name={["params_json", "sl_atr_mult"]}
+                label={labelHint(
+                  "止损 ATR 倍数",
+                  "止损距离 = ATR × 该倍数。倍数越大越不容易被噪声扫掉，但单笔亏损上限也越大（仓位由「单笔风险占比」反算）。默认 1.5。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} step={0.1} />
               </Form.Item>
-              <Form.Item name={["params_json", "tp_atr_mult"]} label="止盈 ATR 倍数">
+              <Form.Item
+                name={["params_json", "tp_atr_mult"]}
+                label={labelHint(
+                  "止盈 ATR 倍数",
+                  "止盈距离 = ATR × 该倍数。它与止损倍数之比≈盈亏比（默认 2.5 / 1.5 ≈ 1.67）。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} step={0.1} />
               </Form.Item>
             </>
           )}
           {step === 2 && (
             <>
-              <Form.Item name="enable_ai_filter" label="启用 AI 研判" valuePropName="checked">
+              <Form.Item
+                name="enable_ai_filter"
+                label={labelHint(
+                  "启用 AI 研判",
+                  "开仓信号先交 AI 审批，通过后才进硬风控。AI 只能否决、或微调止损止盈倍数，不会改数量/杠杆/方向。",
+                )}
+                valuePropName="checked"
+              >
                 <Switch />
               </Form.Item>
-              <Form.Item name="custom_prompt" label="自定义 Prompt">
+              <Form.Item
+                name="custom_prompt"
+                label={labelHint(
+                  "自定义 Prompt",
+                  "作为输入附加给 AI 研判（最多 2000 字），用来说明你的偏好，例如「避免追高」「只看趋势延续」。留空用默认提示词，不影响风控。",
+                )}
+              >
                 <Input.TextArea rows={3} maxLength={2000} />
               </Form.Item>
-              <Form.Item name="risk_per_trade_pct" label="单笔风险占比">
+              <Form.Item
+                name="risk_per_trade_pct"
+                label={labelHint(
+                  "单笔风险占比",
+                  "单笔最多亏账户权益的多少（0.01 = 1%）。系统据此反算下单数量，仍受全局硬风控上限约束；调大等于放大仓位。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} step={0.001} min={0.001} max={0.1} />
               </Form.Item>
-              <Form.Item name="target_leverage" label="目标杠杆">
+              <Form.Item
+                name="target_leverage"
+                label={labelHint(
+                  "目标杠杆",
+                  "下单时希望设置的杠杆。实际会被全局 max_leverage、强平距离预检和新闻窗口上限压低，这里填大不保证真的用大。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} min={1} max={50} />
               </Form.Item>
-              <Form.Item name="stop_trigger_price_type" label="止损触发价类型">
-                <Select options={["LAST", "MARK", "INDEX"].map((v) => ({ value: v }))} />
+              <Form.Item
+                name="stop_trigger_price_type"
+                label={labelHint(
+                  "止损触发价类型",
+                  "条件单用哪个价格判断是否触发：标记价抗插针、最新成交价贴近盘口、指数价是跨所加权。仅在下真单时生效，DRY_RUN 不挂单。",
+                )}
+              >
+                <Select
+                  options={["LAST", "MARK", "INDEX"].map((v) => ({
+                    value: v,
+                    label: label(TRIGGER_PRICE_TYPE_LABEL, v),
+                  }))}
+                />
               </Form.Item>
-              <Form.Item name="take_profit_trigger_price_type" label="止盈触发价类型">
-                <Select options={["LAST", "MARK", "INDEX"].map((v) => ({ value: v }))} />
+              <Form.Item
+                name="take_profit_trigger_price_type"
+                label={labelHint(
+                  "止盈触发价类型",
+                  "同上，作用于止盈条件单。两边用不同类型时，极端行情下可能先后差一档触发。",
+                )}
+              >
+                <Select
+                  options={["LAST", "MARK", "INDEX"].map((v) => ({
+                    value: v,
+                    label: label(TRIGGER_PRICE_TYPE_LABEL, v),
+                  }))}
+                />
               </Form.Item>
-              <Form.Item name="protection_expiration_seconds" label="保护单过期(秒)">
+              <Form.Item
+                name="protection_expiration_seconds"
+                label={labelHint(
+                  "保护单有效期",
+                  "止损/止盈条件单的存活时间，到期未触发会自动失效，需要重新挂。Gate 最短 1 天（86400），默认 7 天（604800）。",
+                )}
+              >
                 <InputNumber style={{ width: "100%" }} min={3600} max={2592000} />
               </Form.Item>
             </>
