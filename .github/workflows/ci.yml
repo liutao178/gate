@@ -18,9 +18,9 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
@@ -50,9 +50,9 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
@@ -65,8 +65,8 @@ jobs:
         run: npx tsc -b --noEmit
 
       - name: Lint
-        # Warnings are allowed on purpose: two pre-existing react-hooks/react-refresh
-        # advisories are tracked but not blocking.
+        # Clean as of 3531729. Kept non-blocking on purpose: a new advisory shows up as an
+        # annotation on the run instead of failing the build. Add --max-warnings 0 to gate it.
         run: npx eslint src
 
       - name: Build
