@@ -65,9 +65,9 @@ jobs:
         run: npx tsc -b --noEmit
 
       - name: Lint
-        # Clean as of 3531729. Kept non-blocking on purpose: a new advisory shows up as an
-        # annotation on the run instead of failing the build. Add --max-warnings 0 to gate it.
-        run: npx eslint src
+        # Gate on warnings too: the codebase is warning-free as of 3531729, so a new
+        # react-hooks/react-refresh advisory should stop the run instead of piling up.
+        run: npx eslint src --max-warnings 0
 
       - name: Build
         run: npm run build
