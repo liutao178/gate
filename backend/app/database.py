@@ -1,67 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from typing import AsyncGenerator
 
-from sqlalchemy import select, text
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
-from app.config import get_settings
+from app.config import BACKEND_ROOT, get_settings
 from app.models import Base, Strategy, SystemSetting
 
 settings = get_settings()
 engine = create_async_engine(settings.database_url, echo=False)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
-# Columns added after initial create_all — SQLite needs explicit ALTER.
-_COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
-    ("positions", "stop_version", "INTEGER DEFAULT 1"),
-    ("system_settings", "max_price_deviation_pct", "NUMERIC(18,8) DEFAULT 0.01"),
-    ("system_settings", "min_notional_usdt", "NUMERIC(18,8) DEFAULT 5"),
-    ("system_settings", "min_stop_distance_pct", "NUMERIC(18,8) DEFAULT 0.003"),
-    ("system_settings", "max_stop_distance_pct", "NUMERIC(18,8) DEFAULT 0.05"),
-    ("system_settings", "daily_loss_limit_pct", "NUMERIC(18,8) DEFAULT 0.05"),
-    ("system_settings", "strategy_daily_loss_pct", "NUMERIC(18,8) DEFAULT 0.03"),
-    ("system_settings", "consecutive_loss_pause_count", "INTEGER DEFAULT 4"),
-    ("system_settings", "consecutive_loss_pause_hours", "INTEGER DEFAULT 4"),
-    ("system_settings", "max_orders_per_day", "INTEGER DEFAULT 100"),
-    ("system_settings", "max_unprotected_ms", "INTEGER DEFAULT 3000"),
-    ("system_settings", "funding_rate_max", "NUMERIC(18,8) DEFAULT 0.001"),
-    ("system_settings", "margin_ratio_warn", "NUMERIC(18,8) DEFAULT 3.0"),
-    ("system_settings", "margin_ratio_reduce", "NUMERIC(18,8) DEFAULT 1.5"),
-    ("system_settings", "max_exposure_multiple", "NUMERIC(18,8) DEFAULT 3"),
-    ("system_settings", "ai_timeout_ms", "INTEGER DEFAULT 8000"),
-    ("system_settings", "auto_flatten_on_drift", "BOOLEAN DEFAULT 0"),
-    ("system_settings", "alert_webhook_url", "VARCHAR(512)"),
-    ("system_settings", "alert_silence_seconds", "INTEGER DEFAULT 300"),
-    ("system_settings", "reconcile_ok", "BOOLEAN DEFAULT 0"),
-    ("ni_window_state", "kind", "VARCHAR(16) DEFAULT 'WINDOW'"),
-    ("ni_window_state", "archived_at", "DATETIME"),
-    ("ni_news_items", "review_status", "VARCHAR(16) DEFAULT 'none'"),
-    # P0 gap fixes
-    ("positions", "take_profit_order_id", "VARCHAR(64)"),
-    ("positions", "contract_multiplier", "NUMERIC(28,12) DEFAULT 1"),
-    ("positions", "realized_pnl", "NUMERIC(18,8) DEFAULT 0"),
-    ("positions", "exit_price", "NUMERIC(28,12)"),
-    ("positions", "close_reason", "VARCHAR(48)"),
-    ("positions", "closed_at", "DATETIME"),
-    ("trade_orders", "protection_json", "JSON"),
-    ("system_settings", "equity_peak_usdt", "NUMERIC(18,8)"),
-    ("system_settings", "margin_auto_reduce", "BOOLEAN DEFAULT 0"),
-    ("system_settings", "margin_reduce_ratio", "NUMERIC(18,8) DEFAULT 0.5"),
-    ("system_settings", "liq_watch_distance_pct", "NUMERIC(18,8) DEFAULT 0.10"),
-    ("system_settings", "liq_warn_distance_pct", "NUMERIC(18,8) DEFAULT 0.05"),
-    ("system_settings", "liq_critical_distance_pct", "NUMERIC(18,8) DEFAULT 0.03"),
-    ("system_settings", "liq_flatten_distance_pct", "NUMERIC(18,8) DEFAULT 0.015"),
-    ("system_settings", "liq_target_distance_pct", "NUMERIC(18,8) DEFAULT 0.06"),
-    ("system_settings", "liq_reduce_cooldown_sec", "INTEGER DEFAULT 30"),
-    ("system_settings", "liq_monitor_interval_sec", "INTEGER DEFAULT 5"),
-    ("system_settings", "min_liq_distance_pct", "NUMERIC(18,8) DEFAULT 0.08"),
-    ("system_settings", "stop_to_liq_ratio_max", "NUMERIC(18,8) DEFAULT 0.5"),
-    ("system_settings", "liq_maintenance_rate_assumed", "NUMERIC(18,8) DEFAULT 0.005"),
-    ("system_settings", "liq_auto_lower_leverage", "BOOLEAN DEFAULT 1"),
-    ("positions", "entry_order_id", "VARCHAR(64)"),
-]
+# First Alembic revision representing the pre-Alembic v1.0.8 schema. Legacy databases
+# created before Alembic (which have tables but no `alembic_version`) are stamped here
+# before upgrading to `head`.
+BASELINE_REVISION = "5fad1b19ab96"
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -69,18 +28,39 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-async def _migrate_columns(conn) -> None:
-    for table, column, col_type in _COLUMN_MIGRATIONS:
-        rows = await conn.execute(text(f"PRAGMA table_info({table})"))
-        existing = {r[1] for r in rows.fetchall()}
-        if column not in existing:
-            await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}"))
+def run_migrations_sync(database_url: str | None = None) -> None:
+    """Apply Alembic migrations to `head` synchronously.
+
+    Handles three database states transparently:
+    1. Managed DB (`alembic_version` present) -> `upgrade head`.
+    2. Legacy pre-Alembic DB (`system_settings` present, no `alembic_version`) ->
+       `stamp BASELINE_REVISION`, then `upgrade head`.
+    3. Empty DB (no tables) -> `upgrade head` from scratch.
+    """
+    target_url = database_url or get_settings().database_url
+    sync_url = target_url.replace("+aiosqlite", "").replace("+asyncpg", "+psycopg2")
+
+    cfg = AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
+    cfg.attributes["database_url"] = sync_url
+    cfg.attributes["skip_logging_config"] = True
+
+    probe = create_engine(sync_url, poolclass=NullPool)
+    try:
+        with probe.connect() as conn:
+            tables = set(inspect(conn).get_table_names())
+    finally:
+        probe.dispose()
+
+    if "alembic_version" not in tables and "system_settings" in tables:
+        alembic_command.stamp(cfg, BASELINE_REVISION)
+
+    alembic_command.upgrade(cfg, "head")
 
 
 async def init_db() -> None:
+    # Run Alembic before opening the async engine connection to avoid SQLite lock contention.
+    await asyncio.to_thread(run_migrations_sync, settings.database_url)
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await _migrate_columns(conn)
         # Gate moved "模拟交易" (futures testnet) to a new host; old fx-api-testnet keys no longer match it.
         await conn.execute(
             text(

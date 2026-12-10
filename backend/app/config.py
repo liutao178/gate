@@ -21,7 +21,6 @@ class Settings(BaseSettings):
     bind_host: str = "127.0.0.1"
     bind_port: int = 8000
     database_url: str = f"sqlite+aiosqlite:///{DEFAULT_DB.as_posix()}"
-    secrets_master_key: str = ""
     app_data_dir: str = ""
 
     def resolve_app_data_dir(self) -> Path:

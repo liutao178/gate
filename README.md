@@ -109,6 +109,33 @@ Backtest（与实盘共用 strategy_engine，结果写入 strategy_metrics）
 - `GET /api/trading/auto-size-checklist`
 - `POST /api/trading/auto-size-probe`（`dry_run_only=true` 仅预览；Testnet 可真实探测）
 
+## 数据库迁移（Alembic）
+
+表结构由 `backend/alembic/` 管理，应用启动时 `init_db()` 自动升级到 `head`。
+
+```powershell
+cd backend
+
+# 改完 app/models.py 后：生成迁移 → 检查 → 应用
+.\.venv\Scripts\python -m alembic revision --autogenerate -m "add_xxx_column"
+.\.venv\Scripts\python -m alembic upgrade head
+
+# 查看当前版本 / 历史
+.\.venv\Scripts\python -m alembic current
+.\.venv\Scripts\python -m alembic history --verbose
+
+# 校验模型与数据库是否一致（有漂移则非零退出）
+.\.venv\Scripts\python -m alembic check
+```
+
+三种库状态都会自动处理：空库直接建、pre-Alembic 老库（有表无 `alembic_version`）自动 stamp baseline 后升级、已纳管的库直接升级。
+
+注意事项：
+
+- `backend/alembic.ini` **只能写纯 ASCII**。Windows 上 Python 用 GBK 读 ini，中文或 `—` 会直接报 `UnicodeDecodeError`。
+- 改 `models.py` 忘了建迁移，`pytest` 会失败（`tests/unit/test_alembic_migrations.py` 跑 `alembic check`）。
+- SQLite 不支持 `ALTER COLUMN` / `DROP COLUMN`，`env.py` 已开 `render_as_batch=True` 走重建表。
+
 ## 混沌测试
 
 ```powershell
