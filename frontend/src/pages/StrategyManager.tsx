@@ -29,15 +29,9 @@ import {
   updateStrategy,
 } from "../api/client";
 import { useVenue } from "../venue/VenueContext";
+import { METRIC_SOURCE_LABEL, STRATEGY_TYPE_LABEL, label } from "../utils/labels";
 
-const STRATEGY_TYPE_LABELS: Record<string, string> = {
-  EMA_PULLBACK: "EMA 趋势回调",
-  RSI_REVERSAL: "RSI 反转",
-  GRID_DYNAMIC: "动态网格",
-  CUSTOM_RULE: "自定义规则",
-};
-
-const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABELS).map(([value, label]) => ({
+const STRATEGY_TYPE_OPTIONS = Object.entries(STRATEGY_TYPE_LABEL).map(([value, label]) => ({
   value,
   label,
 }));
@@ -235,7 +229,7 @@ export default function StrategyManager() {
           {
             title: "类型",
             dataIndex: "strategy_type",
-            render: (v: string) => <Tag>{STRATEGY_TYPE_LABELS[v] || v}</Tag>,
+            render: (v: string) => <Tag title={v}>{label(STRATEGY_TYPE_LABEL, v)}</Tag>,
           },
           { title: "交易对", dataIndex: "symbol" },
           { title: "周期", dataIndex: "timeframe" },
@@ -255,7 +249,7 @@ export default function StrategyManager() {
           {
             title: "AI",
             dataIndex: "enable_ai_filter",
-            render: (v: boolean) => (v ? <Tag color="blue">ON</Tag> : <Tag>OFF</Tag>),
+            render: (v: boolean) => (v ? <Tag color="blue">开</Tag> : <Tag>关</Tag>),
           },
           {
             title: "回测指标",
@@ -264,7 +258,7 @@ export default function StrategyManager() {
               if (!m) return <Tag>无</Tag>;
               return (
                 <Space size={4} wrap>
-                  <Tag color="purple">{m.source}</Tag>
+                  <Tag color="purple" title={m.source}>{label(METRIC_SOURCE_LABEL, m.source)}</Tag>
                   <Tag>PF {Number(m.profit_factor).toFixed(2)}</Tag>
                   <Tag>DD {(Number(m.max_drawdown) * 100).toFixed(1)}%</Tag>
                   <Tag>n={m.trade_count}</Tag>

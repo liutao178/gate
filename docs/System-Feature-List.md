@@ -679,6 +679,8 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 部分参数、审计分页/筛选/导出（G-17）。
 
+**代码 → 中文展示**：表格里的状态类字段统一走 `src/utils/labels.ts`（`final_action`、`signal_direction`、`status`、`side`、`close_reason`、`exec_channel`、`time_in_force`、`trigger`、`event_key`、`position_mode`、`pos_margin_mode`、策略类型/回测来源、新闻等级/影响范围），中文为主文、原代码放在 `title` 悬浮提示里；**未收录的代码原样返回**（新增枚举先让它出现，再决定怎么翻译）。执行模式故意保留英文（如“模拟（DRY_RUN）”），避免模拟/实盘看混。事件流也用同一套映射，不再维护第二份表。
+
 ---
 
 ## 21. 数据模型（SQLite，`backend/data/gate_ai_trader.db`）

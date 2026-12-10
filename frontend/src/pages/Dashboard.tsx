@@ -3,6 +3,7 @@ import { Card, Col, Progress, Row, Select, Space, Table, Tag, Typography, Button
 import { createChart, type IChartApi } from "lightweight-charts";
 import { closePosition, getKlines } from "../api/client";
 import EventStream from "../components/EventStream";
+import { MARGIN_MODE_LABEL, POSITION_MODE_LABEL, SIGNAL_LABEL, label } from "../utils/labels";
 import { useSnapshot } from "../state/SnapshotContext";
 import { useVenue } from "../venue/VenueContext";
 
@@ -188,14 +189,25 @@ export default function Dashboard() {
           pagination={false}
           columns={[
             { title: "币种", dataIndex: "symbol" },
-            { title: "方向", dataIndex: "side" },
+            {
+              title: "方向",
+              dataIndex: "side",
+              render: (v: string) => (
+                <span
+                  style={{ color: v === "LONG" ? "#26a69a" : v === "SHORT" ? "#ef5350" : undefined }}
+                  title={v}
+                >
+                  {label(SIGNAL_LABEL, v)}
+                </span>
+              ),
+            },
             { title: "数量", dataIndex: "quantity" },
             { title: "开仓价", dataIndex: "entry_price" },
             { title: "标记价", dataIndex: "mark_price" },
             { title: "止损", dataIndex: "stop_loss_price" },
             { title: "止盈", dataIndex: "take_profit_price" },
-            { title: "持仓模式", dataIndex: "position_mode" },
-            { title: "保证金", dataIndex: "pos_margin_mode" },
+            { title: "持仓模式", dataIndex: "position_mode", render: (v: string) => <span title={v}>{label(POSITION_MODE_LABEL, v)}</span> },
+            { title: "保证金", dataIndex: "pos_margin_mode", render: (v: string) => <span title={v}>{label(MARGIN_MODE_LABEL, v)}</span> },
             { title: "止损版本", dataIndex: "stop_version" },
             { title: "杠杆", dataIndex: "leverage" },
             { title: "浮动盈亏", dataIndex: "unrealized_pnl" },

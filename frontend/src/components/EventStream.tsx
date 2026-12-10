@@ -7,6 +7,13 @@ import {
   QuestionCircleOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
+import {
+  FINAL_ACTION_LABEL,
+  FINAL_ACTION_TONE,
+  RISK_REASON_LABEL,
+  SIGNAL_REASON_LABEL,
+  label,
+} from "../utils/labels";
 
 /**
  * Live event feed, rendered in plain language.
@@ -32,66 +39,6 @@ const KIND_LABEL: Record<Kind, string> = {
   exit: "平仓",
   manual: "手动",
   other: "其他",
-};
-
-/** Strategy / stop reason codes → 中文说明. Unknown codes are shown verbatim. */
-const REASON_TEXT: Record<string, string> = {
-  ema_pullback_long: "价格回调到快线附近，且快线在慢线上方",
-  ema_pullback_short: "价格反弹到快线附近，且快线在慢线下方",
-  no_ema_pullback: "价格未回调到快线，入场条件不满足",
-  rsi_oversold_boll: "RSI 超卖，且价格跌破布林下轨",
-  rsi_overbought_boll: "RSI 超买，且价格升破布林上轨",
-  no_rsi_reversal: "RSI 未进入极值区，反转条件不满足",
-  grid_near_lower: "价格接近网格下沿",
-  grid_near_upper: "价格接近网格上沿",
-  grid_below_mid: "价格位于网格中轴下方",
-  grid_idle: "价格处在网格中性区间",
-  custom_rule_hit: "命中自定义规则",
-  custom_rule_miss: "未命中自定义规则",
-  empty_custom_rules: "自定义规则为空",
-  not_ready: "K 线不足，指标尚未就绪",
-  insufficient_candles: "K 线数量不足，无法计算指标",
-  spot_short_unsupported: "现货通道不支持做空",
-  STOP_LOSS: "最新标记价已触及止损价",
-  TAKE_PROFIT: "最新标记价已触及止盈价",
-};
-
-/** RiskGuard reject codes → 中文说明. */
-const RISK_TEXT: Record<string, string> = {
-  KILL_SWITCH: "紧急停止开关已打开",
-  RECONCILE_REQUIRED: "与交易所对账未通过",
-  MARKET_STALE: "行情过期，暂停开仓",
-  DUPLICATE_INTENT: "重复下单意图已被拦截",
-  SYMBOL_NOT_ALLOWED: "该币种不在白名单",
-  DUAL_PLUS_FORBIDDEN: "双向持仓模式不允许",
-  EXPOSURE_EXCEEDED: "敞口/单笔风险超过上限",
-  PRICE_INVALID: "价格异常或偏离过大",
-  FUNDING_TOO_HIGH: "资金费率过高",
-  COOLDOWN: "连续亏损后处于冷静期",
-  STOP_INVALID: "止损价不合法",
-  DAILY_LOSS_LIMIT: "当日亏损已达上限",
-  LIQ_PRICE_UNKNOWN: "强平价未知，拒绝开仓",
-  AI_BUDGET_EXHAUSTED: "AI 预算已用尽",
-  NEWS_WINDOW_BLOCK: "处于新闻风控窗口",
-};
-
-/** AuditLog.final_action → 结果标签。 */
-const OUTCOME_TEXT: Record<string, { label: string; tone: "ok" | "warn" | "bad" | "muted" }> = {
-  ORDER_PLACED: { label: "已下单", tone: "ok" },
-  AI_REJECTED: { label: "AI 否决", tone: "warn" },
-  RISK_REJECTED: { label: "风控拦截", tone: "bad" },
-  REVERSE_EXIT: { label: "反向信号，已先平仓", tone: "warn" },
-  NO_SIGNAL: { label: "未产生动作", tone: "muted" },
-  POSITION_CLOSED: { label: "已平仓", tone: "muted" },
-  POSITION_REDUCED: { label: "已减仓", tone: "muted" },
-  LOCAL_STOP_TRIGGERED: { label: "本地止损，已平仓", tone: "bad" },
-  LOCAL_TP_TRIGGERED: { label: "本地止盈，已平仓", tone: "ok" },
-  NEWS_WINDOW_ENTER: { label: "进入新闻风控窗口", tone: "warn" },
-  NEWS_WINDOW_EXIT: { label: "退出新闻风控窗口", tone: "muted" },
-  NEWS_WINDOW_RELEASE: { label: "新闻窗口解除", tone: "muted" },
-  NEWS_WINDOW_REDUCE: { label: "新闻窗口减仓", tone: "warn" },
-  NEWS_WINDOW_TIGHTEN: { label: "新闻窗口收紧止损", tone: "warn" },
-  NEWS_COOLDOWN_ENTER: { label: "进入新闻冷却期", tone: "warn" },
 };
 
 const LONG_COLOR = "#26a69a";
@@ -173,7 +120,7 @@ function describe(raw: any): View {
     symbol,
     tsMs,
     raw,
-    reason: reasonCode ? (REASON_TEXT[reasonCode] ?? reasonCode) : undefined,
+    reason: reasonCode ? label(SIGNAL_REASON_LABEL, reasonCode) : undefined,
   };
 
   if (raw?.event_type === "SIGNAL") {
@@ -360,9 +307,14 @@ export default function EventStream({
               const at = g.tsMs ? new Date(g.tsMs) : null;
               const firstAt = g.count > 1 && g.oldestMs ? new Date(g.oldestMs) : null;
               const expanded = openKey === g.key;
-              const outcome = g.decision ? OUTCOME_TEXT[g.decision.final_action] : undefined;
+              const outcome = g.decision
+                ? {
+                    text: label(FINAL_ACTION_LABEL, g.decision.final_action),
+                    tone: FINAL_ACTION_TONE[g.decision.final_action] ?? "muted",
+                  }
+                : undefined;
               const outcomeDetail = g.decision
-                ? (g.decision.risk_reason && (RISK_TEXT[g.decision.risk_reason] ?? g.decision.risk_reason)) ||
+                ? (g.decision.risk_reason && label(RISK_REASON_LABEL, g.decision.risk_reason)) ||
                   g.decision.ai_reasoning ||
                   undefined
                 : undefined;
@@ -458,7 +410,7 @@ export default function EventStream({
                               cursor: outcomeDetail ? "help" : "default",
                             }}
                           >
-                            {outcome?.label ?? g.decision.final_action}
+                            {outcome?.text ?? g.decision.final_action}
                           </span>
                         </Tooltip>
                         {g.decisionMs ? (

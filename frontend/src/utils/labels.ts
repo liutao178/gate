@@ -1,0 +1,331 @@
+/**
+ * 内部代码 → 中文展示名。
+ *
+ * 后端所有状态字段存的都是英文代码（`AI_REJECTED`、`cross`、`BT_NEWS_ONLY` …），表格里原样
+ * 展示等于让人背字典。这里集中放展示用的映射，页面只调用 `label(map, value)`。
+ *
+ * 三条约定：
+ *  - **未收录的代码原样返回**，不要改成"未知"。新增枚举时先让它在页面上出现，再决定怎么翻译。
+ *  - 展示中文的同时，页面用 `title={原始代码}` 保留原值（鼠标悬停可见），排查问题不用回头查库。
+ *  - 只做展示。任何逻辑判断（比较、筛选、着色规则）都继续用原始代码，不要用中文串比较。
+ *
+ * 钱相关的强状态（执行模式、平仓原因、最终动作）故意保留代码痕迹，翻译里带上原文或颜色，
+ * 避免"实盘"和"模拟"被看成同一个词。
+ */
+
+export type LabelMap = Record<string, string>;
+
+/** 取中文名；空值给 "-"，未收录的代码原样返回。 */
+export function label(map: LabelMap, code: unknown): string {
+  if (code === null || code === undefined || code === "") return "-";
+  const key = String(code);
+  return map[key] ?? key;
+}
+
+/** 方向：信号 / 审计用。下单方向用 `ORDER_SIDE_LABEL`。 */
+export const SIGNAL_LABEL: LabelMap = {
+  LONG: "做多",
+  SHORT: "做空",
+  NONE: "无信号",
+};
+
+/** 方向：委托 / 成交用（Gate 用 BUY/SELL）。 */
+export const ORDER_SIDE_LABEL: LabelMap = {
+  BUY: "买入",
+  SELL: "卖出",
+  LONG: "做多",
+  SHORT: "做空",
+};
+
+/** 审计日志 `final_action`：这条信号最后怎么了。 */
+export const FINAL_ACTION_LABEL: LabelMap = {
+  ORDER_PLACED: "已下单",
+  AI_REJECTED: "AI 否决",
+  RISK_REJECTED: "风控拦截",
+  REVERSE_EXIT: "反向信号，已先平仓",
+  NO_SIGNAL: "未产生动作",
+  POSITION_CLOSED: "已平仓",
+  POSITION_REDUCED: "已减仓",
+  LOCAL_STOP_TRIGGERED: "本地止损，已平仓",
+  LOCAL_TP_TRIGGERED: "本地止盈，已平仓",
+  NEWS_WINDOW_ENTER: "进入新闻风控窗口",
+  NEWS_WINDOW_EXIT: "退出新闻风控窗口",
+  NEWS_WINDOW_RELEASE: "新闻窗口解除",
+  NEWS_WINDOW_REDUCE: "新闻窗口减仓",
+  NEWS_WINDOW_TIGHTEN: "新闻窗口收紧止损",
+  NEWS_COOLDOWN_ENTER: "进入新闻冷却期",
+};
+
+/** 颜色语气，供 Tag / 文字着色（与 `FINAL_ACTION_LABEL` 的取值一一对应）。 */
+export type Tone = "ok" | "warn" | "bad" | "muted";
+
+export const FINAL_ACTION_TONE: Record<string, Tone> = {
+  ORDER_PLACED: "ok",
+  AI_REJECTED: "warn",
+  RISK_REJECTED: "bad",
+  REVERSE_EXIT: "warn",
+  NO_SIGNAL: "muted",
+  POSITION_CLOSED: "muted",
+  POSITION_REDUCED: "muted",
+  LOCAL_STOP_TRIGGERED: "bad",
+  LOCAL_TP_TRIGGERED: "ok",
+  NEWS_WINDOW_ENTER: "warn",
+  NEWS_WINDOW_EXIT: "muted",
+  NEWS_WINDOW_RELEASE: "muted",
+  NEWS_WINDOW_REDUCE: "warn",
+  NEWS_WINDOW_TIGHTEN: "warn",
+  NEWS_COOLDOWN_ENTER: "warn",
+};
+
+/** Tag 需要的 antd 颜色名。 */
+export const TONE_COLOR: Record<Tone, string> = {
+  ok: "green",
+  warn: "orange",
+  bad: "red",
+  muted: "default",
+};
+
+/** 审计日志 `trigger_source`：这次决策是谁触发的。 */
+export const TRIGGER_SOURCE_LABEL: LabelMap = {
+  STRATEGY_SIGNAL: "策略信号",
+  FAST_SIGNAL: "快速信号",
+  MANUAL_TEST: "手动试跑",
+  LOCAL_STOP: "本地止损",
+  LOCAL_TP: "本地止盈",
+  NEWS_INTEL: "新闻情报",
+};
+
+/** `audit_logs.ai_status`：AI 这一步有没有真的发生。 */
+export const AI_STATUS_LABEL: LabelMap = {
+  OK: "AI 已研判",
+  LOCAL_RULES: "本地规则替代",
+  MOCK: "模拟研判",
+  AI_UNAVAILABLE: "AI 不可用",
+  AI_BUDGET_EXHAUSTED: "AI 预算用尽",
+};
+
+/** 风控拒绝码（`RiskGuard` / NewsIntel）→ 原因。 */
+export const RISK_REASON_LABEL: LabelMap = {
+  OK: "通过",
+  KILL_SWITCH: "紧急停止开关已打开",
+  RECONCILE_REQUIRED: "与交易所对账未通过",
+  MARKET_STALE: "行情过期，暂停开仓",
+  DUPLICATE_INTENT: "重复下单意图已被拦截",
+  SYMBOL_NOT_ALLOWED: "该币种不在白名单",
+  DUAL_PLUS_FORBIDDEN: "双向持仓模式不允许",
+  EXPOSURE_EXCEEDED: "敞口/单笔风险超过上限",
+  PRICE_INVALID: "价格异常或偏离过大",
+  FUNDING_TOO_HIGH: "资金费率过高",
+  COOLDOWN: "连续亏损后处于冷静期",
+  STOP_INVALID: "止损价不合法",
+  DAILY_LOSS_LIMIT: "当日亏损已达上限",
+  LIQ_PRICE_UNKNOWN: "强平价未知，拒绝开仓",
+  AI_BUDGET_EXHAUSTED: "AI 预算已用尽",
+  NEWS_WINDOW_BLOCK: "处于新闻风控窗口",
+  NEWS_BLOCK: "处于新闻风控窗口",
+};
+
+/** 策略信号原因码 → 人话。 */
+export const SIGNAL_REASON_LABEL: LabelMap = {
+  ema_pullback_long: "价格回调到快线附近，且快线在慢线上方",
+  ema_pullback_short: "价格反弹到快线附近，且快线在慢线下方",
+  no_ema_pullback: "价格未回调到快线，入场条件不满足",
+  rsi_oversold_boll: "RSI 超卖，且价格跌破布林下轨",
+  rsi_overbought_boll: "RSI 超买，且价格升破布林上轨",
+  no_rsi_reversal: "RSI 未进入极值区，反转条件不满足",
+  grid_near_lower: "价格接近网格下沿",
+  grid_near_upper: "价格接近网格上沿",
+  grid_below_mid: "价格位于网格中轴下方",
+  grid_idle: "价格处在网格中性区间",
+  custom_rule_hit: "命中自定义规则",
+  custom_rule_miss: "未命中自定义规则",
+  empty_custom_rules: "自定义规则为空",
+  not_ready: "K 线不足，指标尚未就绪",
+  insufficient_candles: "K 线数量不足，无法计算指标",
+  spot_short_unsupported: "现货通道不支持做空",
+  STOP_LOSS: "最新标记价已触及止损价",
+  TAKE_PROFIT: "最新标记价已触及止盈价",
+};
+
+/** 委托状态（`trade_orders.status`）。 */
+export const ORDER_STATUS_LABEL: LabelMap = {
+  CREATED: "已创建",
+  OPEN: "挂单中",
+  ACKNOWLEDGED: "已受理",
+  ACKED: "已受理",
+  PARTIALLY_FILLED: "部分成交",
+  FILLED: "已成交",
+  CANCELED: "已撤销",
+  CANCELLED: "已撤销",
+  CLOSED: "已结束",
+  REJECTED: "被拒单",
+  UNKNOWN: "状态未知",
+};
+
+export const ORDER_STATUS_TONE: Record<string, Tone> = {
+  CREATED: "muted",
+  OPEN: "warn",
+  ACKNOWLEDGED: "warn",
+  ACKED: "warn",
+  PARTIALLY_FILLED: "warn",
+  FILLED: "ok",
+  CANCELED: "muted",
+  CANCELLED: "muted",
+  CLOSED: "muted",
+  REJECTED: "bad",
+  UNKNOWN: "bad",
+};
+
+/** 下单通道（`trade_orders.exec_channel`）：这笔单是谁发起的。 */
+export const EXEC_CHANNEL_LABEL: LabelMap = {
+  GATE_API: "交易所 API",
+  MANUAL_CLOSE: "手动平仓",
+  LOCAL_STOP: "本地止损",
+  LOCAL_TP: "本地止盈",
+  SIGNAL_EXIT: "信号反向退出",
+  NEWS_INTEL: "新闻情报",
+  EXCHANGE_PROTECTION: "交易所保护单",
+  KILL_SWITCH: "全局急停",
+  MARGIN_REDUCE: "保证金降仓",
+  AUTO_FLATTEN: "自动清仓",
+  UNPROTECTED_TIMEOUT: "无保护单超时",
+};
+
+/** 有效方式（`trade_orders.time_in_force`）。 */
+export const TIF_LABEL: LabelMap = {
+  GTC: "撤单前一直有效",
+  IOC: "立即成交否则撤销",
+  FOK: "全部成交否则撤销",
+  POC: "只做挂单",
+};
+
+/** 执行模式。保留英文原文，避免"模拟/实盘"被看混。 */
+export const EXECUTION_MODE_LABEL: LabelMap = {
+  DRY_RUN: "模拟（DRY_RUN）",
+  TESTNET: "测试网（TESTNET）",
+  LIVE: "实盘（LIVE）",
+};
+
+/** 持仓状态（`positions.status`）。 */
+export const POSITION_STATUS_LABEL: LabelMap = {
+  OPEN: "持仓中",
+  OPENING: "开仓中",
+  CLOSING: "平仓中",
+  CLOSED: "已平仓",
+};
+
+/** 持仓模式（`positions.position_mode`）。 */
+export const POSITION_MODE_LABEL: LabelMap = {
+  single: "单向持仓",
+  dual_plus: "双向持仓",
+};
+
+/** 保证金模式（`positions.pos_margin_mode`）。 */
+export const MARGIN_MODE_LABEL: LabelMap = {
+  cross: "全仓",
+  isolated: "逐仓",
+};
+
+/** 平仓原因（`positions.close_reason`）。 */
+export const CLOSE_REASON_LABEL: LabelMap = {
+  MANUAL_CLOSE: "手动平仓",
+  STOP_LOSS_LOCAL: "本地止损",
+  TAKE_PROFIT_LOCAL: "本地止盈",
+  REVERSE_SIGNAL: "信号反向，先平后开",
+  UNPROTECTED_TIMEOUT: "无保护单超时，强制平仓",
+  NEWS_REDUCE: "新闻风控减仓",
+  LIQUIDATION: "被交易所强平",
+  ADL: "交易所自动减仓(ADL)",
+  EXCHANGE_CLOSED: "交易所侧已平仓",
+  LIQ_FLATTEN: "距强平过近，强制清仓",
+  LIQ_CRITICAL: "距强平过近，降仓",
+  UNKNOWN_LEGACY: "历史数据（未记录原因）",
+};
+
+/** 对账触发方式（`reconciliation_runs.trigger`）。 */
+export const RECONCILE_TRIGGER_LABEL: LabelMap = {
+  BOOT: "启动时",
+  PERIODIC: "定时",
+  EVENT: "事件触发",
+};
+
+/** 告警级别。 */
+export const ALERT_LEVEL_LABEL: LabelMap = {
+  P0: "P0 紧急",
+  P1: "P1 警告",
+};
+
+/** 告警事件键（`alerts.event_key`）。 */
+export const ALERT_EVENT_LABEL: LabelMap = {
+  AI_CIRCUIT: "AI 熔断",
+  BOOT_RECONCILE_FAIL: "启动对账失败",
+  DAILY_REPORT: "每日日报",
+  KILL_SWITCH_CANCEL_FAILED: "急停撤单失败",
+  LIQ_ACTION_PENDING: "强平动作未完成",
+  LIQ_CRITICAL: "距强平过近（降仓）",
+  LIQ_FLATTEN: "距强平过近（清仓）",
+  LIQ_LOCAL_DRIFT: "强平价本地与交易所不一致",
+  LIQ_PRICE_UNKNOWN: "强平价缺失",
+  LIQ_WARN: "距强平偏近",
+  MARGIN_AUTO_REDUCE: "保证金自动降仓",
+  MARGIN_MONITOR_ERROR: "保证金监控异常",
+  MARGIN_RISK: "保证金风险",
+  MISSING_STOP: "持仓缺少止损",
+  ORPHAN_ADOPTED: "交易所孤儿仓位已接管",
+  ORPHAN_POSITION: "发现交易所孤儿仓位",
+  POSITION_LIQUIDATED: "仓位被强平",
+  PRIVATE_WS_DOWN: "私有 WS 断开",
+  RECONCILE_DRIFT: "对账发现漂移",
+  RESIDUAL_PROTECTION_ORDER: "残留保护单",
+  SLIPPAGE_EXCEEDED: "平仓滑点超限",
+  TP_ORDER_FAILED: "止盈单失败",
+  UNPROTECTED_ORDERS: "存在无保护仓位",
+  UNPROTECTED_TIMEOUT: "无保护窗口超时",
+  WINDOW_RECOVERY_FAILED: "新闻窗口恢复失败",
+  WS_DISCONNECT: "行情 WS 断开",
+};
+
+/** 策略类型。 */
+export const STRATEGY_TYPE_LABEL: LabelMap = {
+  EMA_PULLBACK: "EMA 趋势回调",
+  RSI_REVERSAL: "RSI 反转",
+  GRID_DYNAMIC: "动态网格",
+  CUSTOM_RULE: "自定义规则",
+};
+
+/** 策略状态（`strategies.status`）。 */
+export const STRATEGY_STATUS_LABEL: LabelMap = {
+  RUNNING: "运行中",
+  PAUSED: "已暂停",
+  ARCHIVED: "已归档",
+};
+
+/** 市场类型。 */
+export const MARKET_TYPE_LABEL: LabelMap = {
+  futures: "合约",
+  spot: "现货",
+  cfd: "差价合约",
+};
+
+/** 回测指标来源（`strategy_metrics.source`）。 */
+export const METRIC_SOURCE_LABEL: LabelMap = {
+  BACKTEST: "回测",
+  BT_NEWS_ONLY: "回测·仅事件窗",
+  BT_NEWS_EXCL: "回测·排除事件窗",
+};
+
+/** 新闻等级（A 影响最大）。 */
+export const NEWS_SEVERITY_LABEL: LabelMap = {
+  A: "A 级",
+  B: "B 级",
+  C: "C 级",
+  D: "D 级",
+};
+
+/** 新闻影响范围。 */
+export const NEWS_SCOPE_LABEL: LabelMap = {
+  ALL: "全部品种",
+  SYMBOL: "指定品种",
+  CRYPTO: "加密",
+  GOLD: "黄金",
+};

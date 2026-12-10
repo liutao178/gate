@@ -38,6 +38,7 @@ import {
   decideNewsReview,
 } from "../api/client";
 import { formatDateTime, formatDateTimeUtc } from "../utils/datetime";
+import { NEWS_SCOPE_LABEL, NEWS_SEVERITY_LABEL, label } from "../utils/labels";
 
 const CATEGORY_LABELS: Record<string, string> = {
   FED: "美联储",
@@ -215,7 +216,11 @@ export default function NewsIntelPage() {
                   title: "等级",
                   dataIndex: "severity",
                   width: 70,
-                  render: (v) => <Tag color={v === "A" ? "red" : v === "B" ? "orange" : "default"}>{v}</Tag>,
+                  render: (v) => (
+                    <Tag color={v === "A" ? "red" : v === "B" ? "orange" : "default"} title={v}>
+                      {label(NEWS_SEVERITY_LABEL, v)}
+                    </Tag>
+                  ),
                 },
                 { title: "标题", dataIndex: "title" },
                 {
@@ -224,7 +229,12 @@ export default function NewsIntelPage() {
                   width: 120,
                   render: (v) => categoryLabel(v),
                 },
-                { title: "Scope", dataIndex: "scope", width: 90 },
+                {
+                  title: "影响范围",
+                  dataIndex: "scope",
+                  width: 100,
+                  render: (v: string) => <span title={v}>{label(NEWS_SCOPE_LABEL, v)}</span>,
+                },
                 {
                   title: "备注",
                   width: 100,
@@ -267,7 +277,11 @@ export default function NewsIntelPage() {
                   width: 70,
                   title: "等级",
                   dataIndex: "severity",
-                  render: (v) => <Tag color={v === "A" ? "red" : "default"}>{v}</Tag>,
+                  render: (v) => (
+                    <Tag color={v === "A" ? "red" : "default"} title={v}>
+                      {label(NEWS_SEVERITY_LABEL, v)}
+                    </Tag>
+                  ),
                 },
                 { 
                   title: "标题",
@@ -301,7 +315,11 @@ export default function NewsIntelPage() {
                   title: "等级",
                   dataIndex: "severity",
                   width: 70,
-                  render: (v) => <Tag color={v === "A" ? "red" : "orange"}>{v}</Tag>,
+                  render: (v) => (
+                    <Tag color={v === "A" ? "red" : "orange"} title={v}>
+                      {label(NEWS_SEVERITY_LABEL, v)}
+                    </Tag>
+                  ),
                 },
                 { title: "标题", dataIndex: "title", ellipsis: true },
                 { title: "置信", dataIndex: "confidence", width: 80 },
