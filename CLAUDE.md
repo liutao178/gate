@@ -227,10 +227,13 @@ Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
 - `gate_client` 的交易所请求可能被代理接管
 - NewsIntel 的 4 个外部数据源全部拿不到数据
 
-现在交易链路（`gate_client` / `time_sync` / `notifier`）与 4 个新闻适配器全部
+现在交易链路（`gate_client` / `time_sync` / `notifier`）与全部新闻适配器
 `trust_env=False`。**新增任何出站 HTTP 调用时请照做**，除非你能确定它必须走代理。
 
-> 遗留：`adapters/fedwatch` 抓 CME 页面会 403（反爬），属于正常降级，与代理无关。
+> 历史：`adapters/fedwatch` 抓 CME 页面一直 403，根因不是代理——CME 的 Akamai 边缘直接按出口 IP 封禁
+> （响应体写明 "This IP address is blocked due to suspected web scraping activity"），换 UA 同样 403。
+> 该探针每 15 分钟打一次、且从不产出概率（只上报 `reachable`），等于自己把 IP 送上名单。已移除该适配器
+> 与抓取调用；要 FedWatch 数据请走 CME DataMine / 付费 API，或人工录入，不要伪装 UA 绕过。
 
 ## 7. 不要动的部分
 

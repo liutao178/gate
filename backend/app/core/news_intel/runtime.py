@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
-from app.core.news_intel.adapters import etf_flow, fed_rss, fedwatch, fomc_calendar
+from app.core.news_intel.adapters import etf_flow, fed_rss, fomc_calendar
 from app.core.news_intel.calendar_sync import seed_templates
 from app.core.news_intel.cooldown import open_cooldown_from_news
 from app.core.news_intel.event_window import event_window_manager
@@ -392,8 +392,10 @@ class NewsIntelRuntime:
         if self._last_confirm and (now.timestamp() - self._last_confirm) < interval:
             return
         self._last_confirm = now.timestamp()
-        # Prefer ETF; also probe FedWatch
-        for name, fetcher in (("farside", etf_flow.fetch_btc_etf_flow), ("fedwatch", fedwatch.fetch_fedwatch)):
+        # ETF flow only. The CME FedWatch probe was removed: it never produced probabilities
+        # (probe-only) and CME's Akamai edge bans the egress IP for scraping, so every 15-minute
+        # call returned 403 and only added noise to the health card.
+        for name, fetcher in (("farside", etf_flow.fetch_btc_etf_flow),):
             try:
                 payload = await fetcher()
                 session.add(

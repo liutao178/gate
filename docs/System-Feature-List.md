@@ -521,7 +521,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ```
 CalendarSync(模板/CSV/手动) ─┐
 快讯入口(手动推入/Webhook) ──┼→ EventWindowManager → 约束合并 → bus.news_intel → RiskGuard(开仓)
-确认数据(ETF/FedWatch) ──────┘        └→ 撤单 / reduce / tighten / 告警 / 审计
+确认数据(ETF 流向) ───────┘        └→ 撤单 / reduce / tighten / 告警 / 审计
 Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自愈
 ```
 
@@ -575,8 +575,9 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 - ✅ 手动推入：本机 Token（`X-NewsIntel-Local-Token`，可轮换）+ Origin 须 127.0.0.1/localhost + 10 次/分限流。
 - ✅ Webhook：HMAC-SHA256（`timestamp.nonce.body`）、±300s、nonce 10 分钟防重放、body ≤64KB、60 次/分限流、常量时间比较、密钥可轮换；⚠️ 未配置密钥时允许无签名推送。
-- ✅ ETF 净流入（Farside 尽力而为解析，EOD，仅告警）；FedWatch 仅探活，均不参与决策。每 15 分钟轮询，源连续失败 3 次 `UNAVAILABLE`。
-- ✅ 4 个外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。FedWatch 抓 CME 页面会 403（反爬），属正常降级。
+- ✅ ETF 净流入（Farside 尽力而为解析，EOD，仅告警，不参与决策）。每 15 分钟轮询，源连续失败 3 次 `UNAVAILABLE`。
+- ✅ 外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。
+- ✅ FedWatch 探针已移除：CME 的 Akamai 边缘按**出口 IP** 封禁爬虫（响应体写明 "This IP address is blocked due to suspected web scraping activity"，换 UA 同样 403），且该探针每 15 分钟请求一次却从不产出概率，等于自己把 IP 送上名单。要 FedWatch 数据请走 CME DataMine / 付费 API 或人工录入。
 
 ### 15.7 NewsIntel 设置（`PUT /api/news/settings`）
 

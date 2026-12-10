@@ -30,7 +30,6 @@ DEFAULTS: dict[str, Any] = {
     "lease_ttl_sec": 120,
     "lease_heartbeat_sec": 30,
     "etf_outflow_alert_usd": 5e8,
-    "fedwatch_jump_pct": 10,
     "stale_after_hours": 6,
     "calendar_poll_min": 60,
     "fed_fomc_enabled": True,
