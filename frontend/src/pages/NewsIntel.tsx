@@ -38,6 +38,7 @@ import {
   decideNewsReview,
 } from "../api/client";
 import { formatDateTime, formatDateTimeUtc } from "../utils/datetime";
+import NewsRiskPosture from "../components/NewsRiskPosture";
 import { NEWS_SCOPE_LABEL, NEWS_SEVERITY_LABEL, label } from "../utils/labels";
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -358,37 +359,17 @@ export default function NewsIntelPage() {
         </Col>
 
         <Col span={8}>
-          <Card title="风控姿态" style={{ marginBottom: 16 }}>
-            <pre style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>
-              {JSON.stringify(state?.constraints || {}, null, 2)}
-            </pre>
-            <Typography.Text type="secondary">symbols: {(state?.symbols || []).join(", ") || "-"}</Typography.Text>
-            <div style={{ marginTop: 12 }}>
-              {(windows?.windows || []).map((w: any) => (
-                <div key={w.window_id} style={{ marginBottom: 8 }}>
-                  <Tag color="red">{w.state}</Tag> {w.title}
-                  <div style={{ fontSize: 12, color: "#8b9bb0" }}>
-                    剩余 {w.remaining_sec}s · {w.window_id}
-                    {w.merged_from?.length ? ` · 合并自 ${w.merged_from.length}` : ""}
-                    {w.extensions ? ` · 延长×${w.extensions}` : ""}
-                  </div>
-                  <Button
-                    size="small"
-                    danger
-                    onClick={async () => {
-                      const reason = prompt("解除原因（必填）");
-                      if (!reason) return;
-                      await releaseNewsWindow(w.window_id, reason);
-                      message.success("已解除");
-                      load();
-                    }}
-                  >
-                    人工解除
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </Card>
+          <NewsRiskPosture
+            state={state}
+            windows={windows?.windows || []}
+            onRelease={async (w: any) => {
+              const reason = prompt("解除原因（必填）");
+              if (!reason) return;
+              await releaseNewsWindow(w.window_id, reason);
+              message.success("已解除");
+              load();
+            }}
+          />
 
           <Card title="确认数据" style={{ marginBottom: 16 }}>
             {(confirm || []).map((c) => (

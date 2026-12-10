@@ -329,3 +329,35 @@ export const NEWS_SCOPE_LABEL: LabelMap = {
   CRYPTO: "加密",
   GOLD: "黄金",
 };
+
+/** NewsIntel 阶段（`bus.news_intel.phase`）。ALERT ONLY 表示关掉了强制风控。 */
+export const NEWS_PHASE_LABEL: LabelMap = {
+  IDLE: "空闲",
+  IN_WINDOW: "事件窗口内",
+  COOLDOWN: "冷却期",
+  ALERTING: "告警带",
+  CLOSED: "已结束",
+  "ALERT ONLY": "仅告警（不拦截）",
+};
+
+/** NewsIntel 窗口状态（`ni_window_state.state`）。 */
+export const NEWS_WINDOW_STATE_LABEL: LabelMap = {
+  SCHEDULED: "待触发",
+  IN_WINDOW: "生效中",
+  COOLDOWN: "冷却中",
+  CLOSED: "已结束",
+};
+
+/** 数据可信度（`bus.news_intel.data_trust`）。 */
+export const DATA_TRUST_LABEL: LabelMap = {
+  OK: "正常",
+  STALE: "数据陈旧",
+  UNAVAILABLE: "数据不可用",
+};
+
+/** 窗口内的持仓动作（`constraints.position_action`）。 */
+export const POSITION_ACTION_LABEL: LabelMap = {
+  none: "不动持仓",
+  tighten: "收紧止损",
+  reduce: "按比例减仓",
+};
