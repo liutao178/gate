@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Layout, Menu, Segmented, Tag, Typography } from "antd";
 import {
   DashboardOutlined,
@@ -14,7 +14,8 @@ import TradeLogs from "./pages/TradeLogs";
 import SystemSettings from "./pages/SystemSettings";
 import NewsIntelPage from "./pages/NewsIntel";
 import KillSwitchButton from "./components/KillSwitchButton";
-import { getOverview, getReady } from "./api/client";
+import { getOverview, getReady, subscribeSnapshot } from "./api/client";
+import { SnapshotContext } from "./state/SnapshotContext";
 import { VenueProvider, useVenue, type Venue } from "./venue/VenueContext";
 
 const { Header, Sider, Content } = Layout;
@@ -32,25 +33,46 @@ function Shell() {
     setReady(null);
   }, [venue]);
 
+  const refresh = useCallback(() => {
+    getOverview().then(setOverview).catch(console.error);
+    getReady().then(setReady).catch(console.error);
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const [ov, rd] = await Promise.all([getOverview(), getReady()]);
-        if (!cancelled) {
-          setOverview(ov);
-          setReady(rd);
+    if (venue === "gold") {
+      // The Gold backend has no /api/stream endpoint, so it keeps polling.
+      let cancelled = false;
+      const tick = async () => {
+        // Gold has no /api/stream yet, so it polls — but there is no point polling a hidden tab.
+        if (document.hidden) return;
+        try {
+          const [ov, rd] = await Promise.all([getOverview(), getReady()]);
+          if (!cancelled) {
+            setOverview(ov);
+            setReady(rd);
+          }
+        } catch {
+          /* backend may be starting */
         }
-      } catch {
-        /* backend may be starting */
-      }
-    };
-    tick();
-    const t = setInterval(tick, 5000);
-    return () => {
-      cancelled = true;
-      clearInterval(t);
-    };
+      };
+      tick();
+      const t = setInterval(tick, 5000);
+      document.addEventListener("visibilitychange", tick);
+      return () => {
+        cancelled = true;
+        clearInterval(t);
+        document.removeEventListener("visibilitychange", tick);
+      };
+    }
+
+    // Gate: one server-pushed stream. The browser reconnects on its own.
+    return subscribeSnapshot(
+      ({ overview: ov, ready: rd }) => {
+        setOverview(ov);
+        setReady(rd);
+      },
+      (msg) => console.error("stream error:", msg),
+    );
   }, [venue]);
 
   useEffect(() => {
@@ -196,14 +218,16 @@ function Shell() {
           <KillSwitchButton active={!!overview?.kill_switch} />
         </Header>
         <Content>
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/strategies" element={<StrategyManager />} />
-            <Route path="/news" element={<NewsIntelPage />} />
-            <Route path="/logs" element={<TradeLogs />} />
-            <Route path="/settings" element={<SystemSettings />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <SnapshotContext.Provider value={{ overview, ready, refresh }}>
+            <Routes>
+              <Route path="/" element={<Dashboard />} />
+              <Route path="/strategies" element={<StrategyManager />} />
+              <Route path="/news" element={<NewsIntelPage />} />
+              <Route path="/logs" element={<TradeLogs />} />
+              <Route path="/settings" element={<SystemSettings />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </SnapshotContext.Provider>
           <Typography.Paragraph style={{ padding: "0 20px 20px", color: "#8b9bb0" }}>
             {venue === "gold"
               ? "黄金通道 v0.1 · 策略导入/本地启停 · MT5 执行后续接入 · 本机单用户"

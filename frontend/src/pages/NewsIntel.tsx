@@ -121,9 +121,20 @@ export default function NewsIntelPage() {
   };
 
   useEffect(() => {
-    load().catch(console.error);
-    const t = setInterval(() => load().catch(console.error), 5000);
-    return () => clearInterval(t);
+    // News data (calendar / windows / trust) changes on a minute scale, not a 5 s one, and
+    // this page fires nine requests per tick. Poll slowly and skip ticks while the tab is
+    // hidden — the state is re-read the moment the user comes back.
+    const tick = () => {
+      if (document.hidden) return;
+      load().catch(console.error);
+    };
+    tick();
+    const t = setInterval(tick, 15000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, []);
 
   const phaseColor =

@@ -171,6 +171,40 @@ rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, tf, 0, 500)
 
 ---
 
+### 前端数据获取：优先 SSE，不要新开轮询
+
+仪表盘数据走 `GET /api/stream`（SSE），由 `App.tsx` 的 `Shell` 持有唯一的订阅，通过
+`SnapshotContext` 分发给各页面。**不要在页面里再写 `setInterval` 拉 `/api/trading/overview`** ——
+这正是之前的问题：`App` 和 `Dashboard` 各自每 5 秒拉一次，叠加起来每 5 秒两次，
+Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
+
+关键点：
+
+- 服务端只在 `status_signature()` 变化（kill switch、对账、强平级别、NewsIntel 窗口 …）
+  或每 `SNAPSHOT_INTERVAL`（5s）时推一帧，其余时间静默。
+- 浏览器 `EventSource` 自带重连，前端不需要重试逻辑。
+- **`/api/stream` 只在 Gate 后端（:8000）实现。** 黄金后端（:8001）没有，所以 `App.tsx`
+  在 gold 通道下保留轮询；`client.ts` 的 `subscribeSnapshot()` 在非 gate 通道返回空函数。
+- 交易所权益在 `app/core/snapshot.py` 里缓存 15 秒（`EQUITY_TTL_SECONDS`）。余额不需要
+  5 秒精度，缓存前每个推送周期都是一次签名 REST 调用。
+- 页面级数据（如 NewsIntel 的 9 个接口）已在后台标签页暂停轮询，并降到 15 秒。
+
+`build_overview()` / `build_ready()` 同时被 HTTP 端点和 SSE 使用，**改接口字段时只改
+`app/core/snapshot.py`**，不要在两处分别改。
+
+**`httpx` 必须显式 `trust_env=False`。** 这台机器上的系统代理（以及形如 `[::1]` 的
+`NO_PROXY` 条目）会让 httpx 解析失败，报 `Invalid port: ':1]'`。之前只有
+`gold-backend/gate_import.py` 做了防护，导致：
+
+- `time_sync` 静默失效 → 时钟偏移检测形同虚设（切 LIVE 后签名可能超窗）
+- `gate_client` 的交易所请求可能被代理接管
+- NewsIntel 的 4 个外部数据源全部拿不到数据
+
+现在交易链路（`gate_client` / `time_sync` / `notifier`）与 4 个新闻适配器全部
+`trust_env=False`。**新增任何出站 HTTP 调用时请照做**，除非你能确定它必须走代理。
+
+> 遗留：`adapters/fedwatch` 抓 CME 页面会 403（反爬），属于正常降级，与代理无关。
+
 ## 7. 不要动的部分
 
 `main.py` 的启动状态机（`BOOTING → CLOCK_SKEW → MARKET_DATA_WARM → RECONCILE_REQUIRED → READY`）、`RiskGuard` 的拦截顺序、`order_intents` 先落库再发单、无保护窗口超时平仓、`stop_monitor` 的双通道止损——这些是资金安全的骨架，不是普通业务逻辑。
@@ -191,7 +225,7 @@ rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, tf, 0, 500)
 .\start-gold-backend.ps1 # :8001
 .\start-frontend.ps1     # :5173
 
-# 测试（72 passed）
+# 测试（78 passed）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 ```

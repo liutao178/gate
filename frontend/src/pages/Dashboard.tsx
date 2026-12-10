@@ -1,33 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { Card, Col, Progress, Row, Select, Space, Table, Tag, Timeline, Typography, Button, message, Alert } from "antd";
 import { createChart, type IChartApi } from "lightweight-charts";
-import { closePosition, getKlines, getOverview } from "../api/client";
+import { closePosition, getKlines } from "../api/client";
+import { useSnapshot } from "../state/SnapshotContext";
 import { useVenue } from "../venue/VenueContext";
 
 export default function Dashboard() {
   const { venue } = useVenue();
   const isGold = venue === "gold";
-  const [overview, setOverview] = useState<any>(null);
+  // Shared live snapshot from the App shell — this page no longer polls on its own.
+  const { overview, refresh } = useSnapshot();
   const [symbol, setSymbol] = useState(isGold ? "XAUUSD" : "BTC_USDT");
   const chartRef = useRef<HTMLDivElement>(null);
   const chartApi = useRef<IChartApi | null>(null);
   const seriesRef = useRef<any>(null);
 
-  const load = async () => {
-    const ov = await getOverview();
-    setOverview(ov);
-  };
-
   useEffect(() => {
     setSymbol(venue === "gold" ? "XAUUSD" : "BTC_USDT");
-    setOverview(null);
   }, [venue]);
-
-  useEffect(() => {
-    load().catch(console.error);
-    const t = setInterval(() => load().catch(console.error), (overview?.poll_interval_seconds || 5) * 1000);
-    return () => clearInterval(t);
-  }, [overview?.poll_interval_seconds, venue]);
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -176,7 +166,7 @@ export default function Dashboard() {
                   onClick={async () => {
                     await closePosition(row.id);
                     message.success("已提交平仓");
-                    load();
+                    refresh();
                   }}
                 >
                   手动市价平仓

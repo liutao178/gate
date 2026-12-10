@@ -13,6 +13,7 @@ from app.api import metrics as metrics_api
 from app.api import news_intel as news_intel_api
 from app.api import settings as settings_api
 from app.api import strategies as strategies_api
+from app.api import stream as stream_api
 from app.api import trading as trading_api
 from app.config import get_settings
 from app.core.gate_api_map import self_check
@@ -23,6 +24,7 @@ from app.core.notifier import notifier
 from app.core.private_feed import private_feed
 from app.core.reconciler import reconciler
 from app.core.shared_bus import bus
+from app.core.snapshot import build_ready
 from app.core.stop_monitor import stop_monitor
 from app.core.time_sync import time_sync
 from app.core.trading_orchestrator import trading_orchestrator
@@ -162,6 +164,7 @@ app.include_router(trading_api.router)
 app.include_router(settings_api.router)
 app.include_router(metrics_api.router)
 app.include_router(news_intel_api.router)
+app.include_router(stream_api.router)
 
 
 @app.get("/health/live")
@@ -172,47 +175,7 @@ async def health_live() -> dict:
 
 @app.get("/health/ready")
 async def health_ready(db: AsyncSession = Depends(get_db)) -> dict:
-    row = await get_system_settings(db)
-    snap = bus.status_snapshot()
-    trading_ready = bool(
-        snap["trading_ready"]
-        and not row.kill_switch
-        and row.boot_stage == "READY"
-        and bus.reconcile_ok
-        and (row.execution_mode == "DRY_RUN" or gate_client.status == "VERIFIED")
-    )
-    return {
-        "trading_ready": trading_ready,
-        "boot_stage": row.boot_stage,
-        "kill_switch": row.kill_switch,
-        "execution_mode": row.execution_mode,
-        "mock_market": row.mock_market,
-        "gate": {
-            "status": gate_client.status,
-            "base_url": gate_client.base_url,
-            "error": gate_client.last_error,
-            "key_permissions": gate_client.key_permissions,
-        },
-        "time_sync": time_sync.snapshot(),
-        "reconcile": {
-            "ok": bus.reconcile_ok,
-            "last_summary": reconciler.last_summary,
-        },
-        "rate_limit_hits_minute": bus.rate_limit_hits_minute,
-        "watchdog_heartbeat_ms": bus.watchdog_heartbeat_ms,
-        "channels": snap,
-        "ai_provider": row.ai_provider,
-        "ai_budget_exhausted": bus.ai_budget_exhausted,
-        "ai_circuit_open": bus.ai_circuit_open,
-        "news_intel": {
-            "enabled": bus.news_intel.get("enabled"),
-            "phase": bus.news_intel.get("phase"),
-            "data_trust": bus.news_intel.get("data_trust"),
-            "lease_ok": not bool(bus.news_intel.get("lease_expired")),
-            "enforce_risk": (bus.news_intel.get("constraints_meta") or {}).get("enforce_risk", True),
-            "window_id": bus.news_intel.get("window_id"),
-        },
-    }
+    return await build_ready(db)
 
 
 @app.get("/api/runs/{run_id}", response_model=ApiResponse)

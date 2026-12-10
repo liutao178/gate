@@ -140,6 +140,48 @@ export async function getReady() {
   return data;
 }
 
+export type SnapshotPayload = { overview: any; ready: any };
+
+/**
+ * Live dashboard feed over Server-Sent Events.
+ *
+ * Only the Gate backend exposes `GET /api/stream`; the Gold backend (:8001) does not, so
+ * callers must keep polling while the gold venue is selected. Returns an unsubscribe fn.
+ */
+export function subscribeSnapshot(
+  onSnapshot: (payload: SnapshotPayload) => void,
+  onError?: (message: string) => void,
+): () => void {
+  if (_venue !== "gate") return () => {};
+
+  const es = new EventSource("/api/stream");
+
+  const handleSnapshot = (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data);
+      if (parsed?.overview) onSnapshot(parsed as SnapshotPayload);
+    } catch (err) {
+      onError?.(String(err));
+    }
+  };
+
+  // A server-sent `event: error` frame arrives as a MessageEvent with data; a transport
+  // failure arrives as a plain Event. Only the former is worth surfacing — EventSource
+  // reconnects on its own for the latter.
+  const handleError = (ev: Event) => {
+    if (ev instanceof MessageEvent && ev.data) onError?.(String(ev.data));
+  };
+
+  es.addEventListener("snapshot", handleSnapshot as EventListener);
+  es.addEventListener("error", handleError);
+
+  return () => {
+    es.removeEventListener("snapshot", handleSnapshot as EventListener);
+    es.removeEventListener("error", handleError);
+    es.close();
+  };
+}
+
 export async function runBacktest(strategyId: number, body: Record<string, unknown> = {}) {
   const { data } = await api.post(`/api/strategies/${strategyId}/backtest`, body);
   return data;

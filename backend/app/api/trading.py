@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pydantic import BaseModel, Field
@@ -14,9 +13,9 @@ from pydantic import BaseModel, Field
 from app.core.auto_size_check import build_auto_size_payload, checklist_snapshot
 from app.core.gate_client import gate_client
 from app.core.kill_switch import cancel_entry_orders
-from app.core.pnl import compute_pnl, drawdown_pct, settings_day_start, update_equity_peak
 from app.core.position_closer import close_position_market
 from app.core.shared_bus import bus
+from app.core.snapshot import build_overview
 from app.database import get_db, get_system_settings
 from app.models import Alert, AuditLog, Position, ReconciliationRun, Strategy, TradeOrder
 from app.schemas import ApiResponse, KillSwitchRequest
@@ -30,114 +29,8 @@ def _rid() -> str:
 
 @router.get("/overview", response_model=ApiResponse)
 async def overview(db: AsyncSession = Depends(get_db)) -> ApiResponse:
-    settings = await get_system_settings(db)
-    strategies = (await db.scalars(select(Strategy).where(Strategy.archived.is_(False)))).all()
-    running = sum(1 for s in strategies if s.status == "RUNNING")
-    positions = (
-        await db.scalars(select(Position).where(Position.status.in_(["OPEN", "OPENING", "CLOSING"])))
-    ).all()
-    today = settings_day_start(settings)  # trading-day boundary (settings.trading_day_timezone)
-    intercepts = await db.scalar(
-        select(func.count())
-        .select_from(AuditLog)
-        .where(
-            AuditLog.created_at >= today,
-            AuditLog.final_action.in_(["AI_REJECTED", "RISK_REJECTED"]),
-        )
-    )
-    triggers = await db.scalar(
-        select(func.count()).select_from(AuditLog).where(AuditLog.created_at >= today)
-    )
-    day_pnl = await db.scalar(
-        select(func.coalesce(func.sum(TradeOrder.realized_pnl), 0)).where(TradeOrder.created_at >= today)
-    )
-    pos_out = []
-    exposure = Decimal("0")
-    for p in positions:
-        mark = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol) or p.entry_price
-        mult = Decimal(str(p.contract_multiplier or 1))
-        upnl = compute_pnl(p.side, p.entry_price, mark, p.quantity, mult)
-        exposure += abs(mark * p.quantity * mult)
-        pos_out.append(
-            {
-                "id": p.id,
-                "strategy_id": p.strategy_id,
-                "symbol": p.symbol,
-                "side": p.side,
-                "quantity": str(p.quantity),
-                "entry_price": str(p.entry_price),
-                "mark_price": str(mark),
-                "stop_loss_price": str(p.stop_loss_price) if p.stop_loss_price is not None else None,
-                "take_profit_price": str(p.take_profit_price) if p.take_profit_price is not None else None,
-                "position_mode": p.position_mode,
-                "pos_margin_mode": p.pos_margin_mode,
-                "leverage": str(p.leverage),
-                "unrealized_pnl": str(upnl),
-                "liq": bus.liq_positions.get(f"{p.symbol}:{p.side}"),
-                "protection_order_id": p.protection_order_id,
-                "stop_version": getattr(p, "stop_version", 1),
-                "stop_trigger_price_type": p.stop_trigger_price_type,
-                "status": p.status,
-            }
-        )
-    equity = Decimal(settings.account_equity_usdt)
-    if settings.execution_mode != "DRY_RUN" and gate_client.status == "VERIFIED":
-        try:
-            live_eq = await gate_client.get_equity(settings)
-            if live_eq is not None:
-                equity = live_eq
-                settings.account_equity_usdt = equity
-                update_equity_peak(settings, equity)
-                await db.commit()
-        except Exception:
-            pass
-    status = bus.status_snapshot()
-    return ApiResponse(
-        request_id=_rid(),
-        data={
-            "account_equity_usdt": str(equity),
-            "equity_peak_usdt": str(settings.equity_peak_usdt) if settings.equity_peak_usdt is not None else None,
-            "drawdown_pct": float(drawdown_pct(settings)),
-            "margin_state": bus.margin_state,
-            "margin_ratio": bus.margin_ratio,
-            "liq_level": bus.liq_level,
-            "liq_min_room_pct": (bus.liq_min_room * 100) if bus.liq_min_room is not None else None,
-            "today_pnl": str(day_pnl or 0),
-            "running_strategies": running,
-            "total_strategies": len(strategies),
-            "today_triggers": int(triggers or 0),
-            "today_intercepts": int(intercepts or 0),
-            "exposure_usdt": str(exposure),
-            "exposure_pct": float(exposure / equity) if equity else 0,
-            "trading_ready": status["trading_ready"] and not settings.kill_switch,
-            "boot_stage": settings.boot_stage or status["boot_stage"],
-            "execution_mode": settings.execution_mode,
-            "mock_market": settings.mock_market,
-            "kill_switch": settings.kill_switch,
-            "ai_budget": {
-                "calls_used": settings.ai_calls_used_today,
-                "calls_limit": settings.ai_daily_call_limit,
-                "tokens_used": settings.ai_tokens_used_today,
-                "tokens_limit": settings.ai_daily_token_limit,
-                "cost_used_usd": str(settings.ai_cost_used_today_usd),
-                "cost_limit_usd": str(settings.ai_daily_cost_limit_usd),
-                "exhausted": bus.ai_budget_exhausted,
-                "circuit_open": bus.ai_circuit_open,
-            },
-            "reconcile_ok": bus.reconcile_ok,
-            "gate_status": gate_client.status,
-            "channels": status,
-            "news_intel": {
-                "phase": bus.news_intel.get("phase"),
-                "data_trust": bus.news_intel.get("data_trust"),
-                "lease_ok": not bool(bus.news_intel.get("lease_expired")),
-                "enabled": bus.news_intel.get("enabled"),
-                "window_id": bus.news_intel.get("window_id"),
-            },
-            "positions": pos_out,
-            "poll_interval_seconds": settings.dashboard_poll_interval_seconds,
-        },
-    )
+    """Dashboard payload. Built by `app.core.snapshot` so `/api/stream` shares it."""
+    return ApiResponse(request_id=_rid(), data=await build_overview(db))
 
 
 @router.get("/klines", response_model=ApiResponse)
