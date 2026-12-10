@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Optional
 
-
 ACTION_RANK = {"none": 0, "tighten": 1, "reduce": 2}
 
 

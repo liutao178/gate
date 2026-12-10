@@ -6,7 +6,7 @@ import secrets
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Optional
+from typing import Deque
 
 
 @dataclass

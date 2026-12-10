@@ -10,11 +10,11 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
+from app.core import liq_guard
 from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.openai_agent import openai_agent
 from app.core.pnl import evaluate_margin, update_equity_peak
-from app.core import liq_guard
 from app.core.position_closer import close_position_market
 from app.core.reconciler import reconciler
 from app.core.risk_guard import risk_guard
@@ -934,15 +934,14 @@ class TradingOrchestrator:
         eff_leverage = d.eff_leverage
 
 
-        # Register local stop at worst-case fill BEFORE exchange protection confirms
-        slip = Decimal(str(settings.max_slippage_pct or "0.005"))
-        worst_stop = stop_loss
-        provisional_id = f"prov-{client_order_id[-12:]}"
+        # Register a local stop BEFORE exchange protection confirms, so a fill is never
+        # unprotected. It uses the planned stop price: `max_slippage_pct` only feeds
+        # `_check_close_slippage` on the closing path, not the entry stop.
         bus.hard_stops[hash(client_order_id) & 0x7FFFFFFF] = HardStop(
             position_id=hash(client_order_id) & 0x7FFFFFFF,
             symbol=st.symbol,
             side=side,
-            stop_price=worst_stop,
+            stop_price=stop_loss,
             price_type=st.stop_trigger_price_type,
             quantity=risk.quantity,
             version=1,

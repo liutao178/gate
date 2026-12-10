@@ -44,8 +44,9 @@ def test_partial_fill_stop_version_bump():
 def test_duplicate_client_order_idempotent_key():
     # two events same dedupe key within 1s → second dropped
     bus = SharedStateBus()
-    from app.core.shared_bus import MarketEvent
     import time
+
+    from app.core.shared_bus import MarketEvent
 
     e = MarketEvent(
         event_id="a",
@@ -82,8 +83,9 @@ def test_ai_circuit_after_three_failures():
 
 def test_protective_priority_in_write_queue_ordering():
     # lower priority number wins
-    from app.core.gate_client import WriteRequest
     import asyncio
+
+    from app.core.gate_client import WriteRequest
 
     loop = asyncio.new_event_loop()
     fut1 = loop.create_future()

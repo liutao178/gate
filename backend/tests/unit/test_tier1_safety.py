@@ -25,7 +25,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.gate_client import gate_client
 from app.core.news_intel import position_actions as pa
 from app.core.news_intel.defaults import DEFAULTS
-from app.core.news_intel.event_window import EventWindowManager, TAKEOVER_TTL_SEC
+from app.core.news_intel.event_window import TAKEOVER_TTL_SEC, EventWindowManager
 from app.core.news_intel.runtime import RUNTIME_MANUAL_SEC, RUNTIME_STALL_SEC, NewsIntelRuntime
 from app.core.shared_bus import HardStop, bus
 from app.models import Base, NiReduceProgress, NiWindowState, Position, SystemSetting

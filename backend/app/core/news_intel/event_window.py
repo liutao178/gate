@@ -5,7 +5,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.gate_client import gate_client
 from app.core.news_intel.constraint_merge import merge_constraints, slice_from_rules
 from app.core.news_intel.defaults import SEVERITY_RANK
-from app.core.news_intel.order_classify import classify_order, classify_order_class
+from app.core.news_intel.order_classify import classify_order_class
 from app.core.news_intel.position_actions import (
     _latest_atr,
     local_stop_takeover,
@@ -846,13 +846,11 @@ class EventWindowManager:
             o.finished_at = datetime.utcnow()
             cancels += 1
             if settings.execution_mode != "DRY_RUN" and o.exchange_order_id:
-                ok = False
                 for attempt in range(3):
                     try:
                         await gate_client.cancel_order(
                             settings, o.client_order_id, exchange_order_id=o.exchange_order_id
                         )
-                        ok = True
                         break
                     except Exception as exc:  # noqa: BLE001
                         if attempt >= 2:

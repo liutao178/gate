@@ -1,12 +1,11 @@
-from __future__ import annotations
-
 """
 Gate conditional order auto_size verification helpers (PRD §9.1).
 Checklist items must be confirmed on Testnet before Live reliance.
 """
 
-from typing import Any
+from __future__ import annotations
 
+from typing import Any
 
 CHECKLIST = [
     {

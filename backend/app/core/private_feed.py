@@ -6,9 +6,9 @@ import time
 from typing import Any, Optional
 
 from app.core.fill_ingest import ingest_orders, ingest_user_trades
+from app.core.gate_endpoints import futures_ws_host
 from app.core.notifier import notifier
 from app.core.reconciler import reconciler
-from app.core.gate_endpoints import futures_ws_host
 from app.core.shared_bus import bus
 from app.database import SessionLocal, get_system_settings
 

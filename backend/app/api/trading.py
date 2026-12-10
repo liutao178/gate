@@ -5,10 +5,9 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from pydantic import BaseModel, Field
 
 from app.core.auto_size_check import build_auto_size_payload, checklist_snapshot
 from app.core.gate_client import gate_client

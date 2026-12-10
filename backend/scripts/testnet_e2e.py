@@ -23,7 +23,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from app.core.gate_client import GateClient, gate_client
+from app.core.gate_client import gate_client
 from app.core.gate_endpoints import futures_ws_host
 from app.database import SessionLocal
 from app.models import SystemSetting

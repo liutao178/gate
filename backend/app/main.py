@@ -58,7 +58,7 @@ def _acquire_instance_lock() -> None:
         _lock_fh.flush()
     except OSError:
         print("Another gate-ai-trader instance holds the lock; refusing to start.", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
 
 @asynccontextmanager

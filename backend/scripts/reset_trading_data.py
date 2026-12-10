@@ -25,7 +25,6 @@ Stop the backend first (``.\\stop-all.ps1``) so no background task writes mid-re
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import sys
 from datetime import datetime

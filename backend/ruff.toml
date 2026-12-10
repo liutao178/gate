@@ -1,0 +1,36 @@
+# Ruff configuration for the Gate backend.
+#
+# Deliberately narrow for a first pass: this project predates the linter, so the ruleset
+# targets real defects and import hygiene rather than reformatting 14k lines. Widen the
+# `select` list over time; do not add rules that would require touching code for style only.
+#
+# Run:
+#   cd backend
+#   .\.venv\Scripts\python -m ruff check app tests scripts
+#   .\.venv\Scripts\python -m ruff check app tests scripts --fix
+
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv", "data", "alembic/versions"]
+
+[lint]
+select = [
+    "E4",  # import style errors
+    "E7",  # statement-level errors
+    "E9",  # runtime errors (syntax, undefined names)
+    "F",   # pyflakes: unused imports/variables, redefinitions
+    "I",   # import sorting
+    "B",   # flake8-bugbear: likely bugs
+]
+
+ignore = [
+    # FastAPI's `db: AsyncSession = Depends(get_db)` is the documented pattern, not a bug.
+    "B008",
+    # Line length is not enforced yet: the codebase has ~76 lines over 120 chars and
+    # reflowing them all would bury the useful findings. Enable once the rest is clean.
+    "E501",
+]
+
+[lint.per-file-ignores]
+# Tests intentionally import inside functions to isolate fixtures / patch targets.
+"tests/**" = ["F401", "F811"]

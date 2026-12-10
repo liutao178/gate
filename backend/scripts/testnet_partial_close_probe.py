@@ -92,7 +92,7 @@ async def main() -> int:
         for p in await _positions(s):
             size = Decimal(str(p["size"]))
             for _ in range(5):
-                r = await gate_client.close_position(
+                await gate_client.close_position(
                     s, symbol=SYMBOL, side="LONG" if size > 0 else "SHORT", quantity=abs(size),
                     client_order_id=f"t-pc-cln-{tag}")
                 await asyncio.sleep(2)

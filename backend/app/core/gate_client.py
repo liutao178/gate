@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -10,14 +11,11 @@ from typing import Any, Optional
 
 import httpx
 
-import math
-
 from app.core.gate_api_map import FeatureDisabledError, to_price_type, to_tif
 from app.core.gate_auth import build_query, encode_query, gen_sign, split_base_url
 from app.core.shared_bus import bus
 from app.core.time_sync import time_sync
 from app.models import SystemSetting
-
 
 MIN_TRIGGER_EXPIRATION_S = 86400
 
@@ -631,8 +629,8 @@ class GateClient:
     ) -> dict[str, Any]:
         """Create ordinary conditional / plan order (not TrailOrder). Prefer auto_size."""
         pt = to_price_type("CONDITIONAL", price_type)
-        # Force reduce-only on protective path
-        reduce_only = True
+        # Protective orders are always reduce-only: `initial` below hardcodes it, ignoring
+        # the `reduce_only` argument on purpose (a protective order must never open exposure).
         if settings.execution_mode == "DRY_RUN":
             return {
                 "ok": True,

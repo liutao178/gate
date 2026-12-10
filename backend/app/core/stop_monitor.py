@@ -57,8 +57,8 @@ class StopMonitor:
                     else:
                         for sym in symbols:
                             try:
-                                meta = await gate_client.get_market_meta(sym, settings=settings)
-                                # mark_price may not be in meta; fall back to last known
+                                # Last known price first; the exchange ticker is only
+                                # consulted when nothing local exists (avoids a request per tick).
                                 px = bus.latest_marks.get(sym) or bus.latest_prices.get(sym)
                                 # Prefer ticker via public contracts last if available
                                 if px is not None:

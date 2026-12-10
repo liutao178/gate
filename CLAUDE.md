@@ -255,6 +255,16 @@ Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
 # 测试（78 passed）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
+
+# Lint
+cd backend
+.\.venv\Scripts\python -m ruff check app tests scripts
+.\.venv\Scripts\python -m ruff check app tests scripts --fix
+
+cd frontend
+npm run lint        # eslint src
+npm run typecheck   # tsc -b --noEmit
+npm run build
 ```
 
 健康检查：`http://127.0.0.1:8000/health/ready`（Gate）、`http://127.0.0.1:8001/health/ready`（黄金）
@@ -265,13 +275,13 @@ cd backend
 
 | 项 | 说明 |
 |---|---|
-| 无 lint / format | 后端无 ruff/black/mypy，前端无 eslint/prettier |
-| 无 CI | 无 `.github/workflows`，检查全靠手动 |
-| 无 git hook | `.git/hooks` 只有 sample 模板 |
+| 无 format | 后端装了 ruff 但不强制 `ruff format`；前端装了 prettier 但未接入 CI |
+| 无 git hook | `.git/hooks` 只有 sample 模板；靠 CI 拦 |
 | 策略代码重复 | 见第 1 节 |
 | 密钥明文 | 见第 5 节（**已确认的设计决定**，不要改） |
 | God Object 剓余 | `gate_client.py` 1207 行（7 种职责）、`event_window.py` 974 行；`_execute_entry` 235 行 |
 | 前端无状态管理 | 3 个页面 500+ 行，全靠 `useState` |
 | 单例只隔离了 `bus` | `gate_client` / `notifier` / `time_sync` 等仍未重置，见第 4 节 |
+| 2 个前端 warning | `exhaustive-deps` / `react-refresh`，不阻塞 CI |
 
-已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）、手写列迁移 → Alembic（第 3 节）、误导的加密配置（第 5 节）、`_handle_event` 658 行 → 403 行 + 2 个阶段方法（第 6 节）、`gate_client` worker 无法重建、`unprot_task` 取消不等待（第 6 节）。
+已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）、手写列迁移 → Alembic（第 3 节）、误导的加密配置（第 5 节）、`_handle_event` 658 行 → 403 行 + 2 个阶段方法（第 6 节）、`gate_client` worker 无法重建、`unprot_task` 取消不等待（第 6 节）、全新库 WAL 启动失败、ruff / eslint / GitHub Actions CI。

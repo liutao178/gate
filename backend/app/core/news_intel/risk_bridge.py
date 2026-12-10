@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 from app.core.news_intel.defaults import SEVERITY_RANK
 from app.core.shared_bus import bus

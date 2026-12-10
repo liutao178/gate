@@ -22,7 +22,6 @@ import asyncio
 import sys
 import uuid
 from decimal import Decimal
-from typing import Any
 
 from sqlalchemy import select
 

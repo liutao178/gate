@@ -125,7 +125,7 @@ def meetings_to_events(start: datetime, end: datetime, has_sep: bool) -> list[di
             {
                 "external_id": f"fomc-{start.date().isoformat()}-d1",
                 "source": SOURCE,
-                "title": f"FOMC Meeting Day 1 (watch liquidity)",
+                "title": "FOMC Meeting Day 1 (watch liquidity)",
                 "country": "US",
                 "category": "FED",
                 "severity": "B",

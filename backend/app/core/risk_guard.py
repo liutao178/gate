@@ -4,8 +4,8 @@ import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_DOWN
-from typing import Any, Optional
+from decimal import ROUND_DOWN, Decimal
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession

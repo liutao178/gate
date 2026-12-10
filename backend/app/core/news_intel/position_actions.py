@@ -2,18 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from decimal import Decimal, ROUND_DOWN
 from datetime import datetime
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gate_client import gate_client
-from app.core.position_closer import finalize_close
 from app.core.indicators import atr as atr_series
 from app.core.indicators import candles_to_df
 from app.core.notifier import notifier
+from app.core.position_closer import finalize_close
 from app.core.shared_bus import HardStop, bus
 from app.models import (
     AuditLog,

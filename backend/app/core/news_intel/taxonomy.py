@@ -4,7 +4,6 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-
 CATEGORY_DEFAULT_SCOPE = {
     "FED": "ALL",
     "MACRO_DATA": "ALL",

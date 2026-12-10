@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-import time
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -28,7 +27,6 @@ from typing import Any
 from sqlalchemy import select
 
 from app.core.gate_client import gate_client
-from app.core.gate_endpoints import futures_ws_host
 from app.database import SessionLocal
 from app.models import SystemSetting
 from scripts.testnet_e2e import _ws_listener  # reuse the private WS subscriber

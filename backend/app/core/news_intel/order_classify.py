@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Order ownership / kind for NewsIntel cancel path (Gate-v1.0.8 §5.4).
 
 UNKNOWN safety rationale:
@@ -7,6 +5,8 @@ UNKNOWN safety rationale:
 - Missing an entry cancel → window may fill one entry (bounded by per-trade risk)
 Therefore UNKNOWN is never cancelled; instead local stop takeover + P0 alert.
 """
+
+from __future__ import annotations
 
 from typing import Any, Literal, Optional
 

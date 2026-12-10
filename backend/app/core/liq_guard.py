@@ -319,7 +319,7 @@ async def evaluate(session: Any, settings: Any, acct: Optional[dict] = None) -> 
     rooms = [r for st, r in statuses if st == OK and r is not None]
     min_room = min(rooms) if rooms else None
     level = level_for_room(min_room, th)
-    unknown = [p for p, (st, _r) in zip(positions, statuses) if st == UNKNOWN]
+    unknown = [p for p, (st, _r) in zip(positions, statuses, strict=True) if st == UNKNOWN]
     if unknown and LEVEL_ORDER[level] < LEVEL_ORDER["WARN"]:
         # docs §23.2.1: a missing liq_price is "unknown" (not "far"): block new opens and alert, never act blindly.
         level = "WARN"
@@ -340,7 +340,7 @@ async def evaluate(session: Any, settings: Any, acct: Optional[dict] = None) -> 
             "status": st,
             "level": level_for_room(r, th) if st == OK else ("NORMAL" if st == FAR else "WARN"),
         }
-        for p, (st, r) in zip(positions, statuses)
+        for p, (st, r) in zip(positions, statuses, strict=True)
     }
     prev = bus.liq_level
     bus.liq_level = level

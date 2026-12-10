@@ -232,9 +232,9 @@ async def backtest_strategy(
             o = px
             c = max(px * (1 + drift + shock), 0.01)
             h = max(o, c) * (1 + abs(rng.gauss(0, 0.001)))
-            l = min(o, c) * (1 - abs(rng.gauss(0, 0.001)))
+            low = min(o, c) * (1 - abs(rng.gauss(0, 0.001)))
             candles.append(
-                {"ts": 1_700_000_000 + i * 900, "open": o, "high": h, "low": l, "close": c, "volume": 10 + abs(rng.gauss(2, 1))}
+                {"ts": 1_700_000_000 + i * 900, "open": o, "high": h, "low": low, "close": c, "volume": 10 + abs(rng.gauss(2, 1))}
             )
             px = c
 

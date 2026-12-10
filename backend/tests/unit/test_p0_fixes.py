@@ -25,7 +25,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from app.core import fill_ingest, kill_switch as ks, reconciler as recon_mod
+from app.core import fill_ingest
+from app.core import kill_switch as ks
+from app.core import reconciler as recon_mod
 from app.core.gate_client import gate_client
 from app.core.pnl import compute_pnl, trading_day_start_utc
 from app.core.position_closer import close_position_market, finalize_close
@@ -377,7 +379,8 @@ async def _open_checks_projected_liq_distance() -> None:
 
 
 async def _liq_monitor_failure_is_loud_and_fails_safe() -> None:
-    from app.core import liq_guard, trading_orchestrator as orch
+    from app.core import liq_guard
+    from app.core import trading_orchestrator as orch
 
     boom_calls = {"n": 0}
 

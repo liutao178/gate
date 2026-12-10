@@ -14,11 +14,12 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from alembic import command as alembic_command
+import pytest
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import NullPool
 
+from alembic import command as alembic_command
 from app.config import BACKEND_ROOT
 from app.database import BASELINE_REVISION, run_migrations_sync
 from app.models import Base
@@ -63,26 +64,24 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path) -> None:
 
 
 def test_legacy_pre_alembic_db_upgrades_cleanly(tmp_path: Path) -> None:
-    """A pre-Alembic DB (like v1.0.8) has tables & rows but no `alembic_version`."""
-    real_db = BACKEND_ROOT / "data" / "gate_ai_trader.db"
-    db = tmp_path / "legacy.db"
+    """A pre-Alembic DB (like v1.0.8) has tables & rows but no `alembic_version`.
 
-    if real_db.exists():
-        shutil.copy2(real_db, db)
-        # Ensure we test the pre-Alembic state even if the real DB gets stamped later.
-        conn = sqlite3.connect(db)
-        conn.execute("DROP TABLE IF EXISTS alembic_version")
-        before_settings = conn.execute("SELECT COUNT(*) FROM system_settings").fetchone()[0]
-        before_orders = conn.execute("SELECT COUNT(*) FROM trade_orders").fetchone()[0]
-        conn.commit()
-        conn.close()
-    else:
-        eng = create_engine(f"sqlite:///{db.as_posix()}", poolclass=NullPool)
-        Base.metadata.create_all(eng)
-        with eng.begin() as c:
-            c.execute(text("INSERT INTO system_settings (id) VALUES (1)"))
-        eng.dispose()
-        before_settings, before_orders = 1, 0
+    Requires a real database to copy from: synthesising one with `create_all` produces the
+    *current* schema, which is not the legacy shape this test is about.
+    """
+    real_db = BACKEND_ROOT / "data" / "gate_ai_trader.db"
+    if not real_db.exists():
+        pytest.skip("needs backend/data/gate_ai_trader.db; run init_db first")
+
+    db = tmp_path / "legacy.db"
+    shutil.copy2(real_db, db)
+    # Ensure we test the pre-Alembic state even if the real DB gets stamped later.
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE IF EXISTS alembic_version")
+    before_settings = conn.execute("SELECT COUNT(*) FROM system_settings").fetchone()[0]
+    before_orders = conn.execute("SELECT COUNT(*) FROM trade_orders").fetchone()[0]
+    conn.commit()
+    conn.close()
 
     run_migrations_sync(f"sqlite+aiosqlite:///{db.as_posix()}")
 

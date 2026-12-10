@@ -25,8 +25,8 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
-from app.core.snapshot import build_overview, build_ready, status_signature
 from app.core.shared_bus import bus
+from app.core.snapshot import build_overview, build_ready, status_signature
 from app.database import SessionLocal
 
 router = APIRouter(prefix="/api", tags=["stream"])

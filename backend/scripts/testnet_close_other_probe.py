@@ -17,11 +17,11 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from app.core.gate_client import gate_client
 from app.core import liq_guard as lg
+from app.core.gate_client import gate_client
 from app.database import SessionLocal
 from app.models import SystemSetting
-from scripts.testnet_qmax_multi_probe import BTC, ETH, _flatten, _free_other, _last, _open, _positions, _total
+from scripts.testnet_qmax_multi_probe import BTC, ETH, _flatten, _last, _open, _positions, _total
 from scripts.testnet_qmax_probe import RESULTS, check
 
 CROSS_LIMIT = 50
