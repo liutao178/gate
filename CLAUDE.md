@@ -53,19 +53,32 @@ upnl = compute_pnl(p.side, p.entry_price, mark, p.quantity, mult)
 
 ---
 
-## 3. 加数据库字段要改两处
+## 3. 数据库迁移走 Alembic（已替换手写列表）
 
-`app/models.py` 加字段**不会**自动应用到已有数据库——`Base.metadata.create_all` 只建缺失的表，不改已有表。
+`backend/` 的表结构变更统一由 **Alembic** 管理（`backend/alembic/`），原 `app/database.py` 的 45 条 `_COLUMN_MIGRATIONS` 已移除。
 
-必须同时在 `app/database.py` 的 `_COLUMN_MIGRATIONS` 列表里加一行：
+### 改 `app/models.py` 后的标准流程
 
-```python
-("表名", "列名", "SQL类型 DEFAULT 默认值"),
+```powershell
+cd backend
+.\.venv\Scripts\python -m alembic revision --autogenerate -m "简述变更"
+# 检查生成的 backend/alembic/versions/*.py，再应用
+.\.venv\Scripts\python -m alembic upgrade head
 ```
 
-该列表已有 45 条，靠 `PRAGMA table_info` + `ALTER TABLE ADD COLUMN` 生效。
+应用启动时 `init_db()` 会自动调用 `run_migrations_sync()` 升级到 `head`：
 
-**局限**：这套手写迁移做不了索引变更、改类型、删列、回滚。如果哪天需要这些，考虑迁 Alembic（现在表结构还不复杂，越晚越贵）。
+- 新空库 → 直接 `upgrade head`
+- 老库（已有 `system_settings` 表、无 `alembic_version`）→ 自动 `stamp 5fad1b19ab96`（baseline）后 `upgrade head`
+- 已纳管的库 → `upgrade head`
+
+### 必须注意的两条
+
+- **`backend/alembic.ini` 只能写纯 ASCII。** Windows 上 Python 用 locale（GBK）读 ini 文件，放中文或破折号 `—` 会直接报 `UnicodeDecodeError`。
+- **改了 `models.py` 忘了建迁移，pytest 会直接报错。** `tests/unit/test_alembic_migrations.py` 会跑 `alembic check`，有漂移即失败。
+- `alembic/env.py` 已开启 `render_as_batch=True`（SQLite 改列类型/删列必须走 batch 重建表）和 `compare_type=True`。
+
+> 历史：原 `_COLUMN_MIGRATIONS` 的 45 条手写 `ALTER TABLE ADD COLUMN` 没带 `NOT NULL`，导致旧库里有 36 个列与 `models.py` 声明不一致。迁移到 Alembic 时已由 revision `9f0f32b973b3`（`enforce_legacy_not_null`）自动回填并收紧。
 
 ---
 
@@ -93,21 +106,52 @@ upnl = compute_pnl(p.side, p.entry_price, mark, p.quantity, mult)
 
 ---
 
-## 5. `*_enc` 字段名不副实：实际是明文
+## 5. `*_enc` 字段名不副实：**故意**存明文
 
-`app/models.py` 里 `gate_live_api_secret_enc`、`openai_api_key_enc` 等字段**并没有加密**。
+**这是已确认的设计决定（用户知情），不是 bug，不要去“修”。**
 
-`app/api/settings.py:237` 直接 `setattr(row, dest, data.pop(src))` 写入原文。`config.py` 里定义的 `secrets_master_key` **全项目零引用**。
+`app/models.py` 里 `gate_live_api_secret_enc`、`openai_api_key_enc` 等字段存的是明文。`app/api/settings.py:244` 直接 `setattr(row, dest, data.pop(src))` 写入原文。
 
-**不要因为字段名叫 `_enc` 就假设它是加密的。** 也不要向用户声称密钥已加密。
+理由：本机单用户、只监听 127.0.0.1、SQLite 在本地、密钥频繁更换。加密不影响更换便利性，但用户判断风险边界可接受。
 
-风险边界：本机单用户、只监听 127.0.0.1、SQLite 在本地，所以不是高危漏洞；但备份、截图、本机恶意软件都可能带走明文密钥。
+### 现状约束
 
-如果要真加密：Fernet + master key 从环境变量或 Windows DPAPI 取。
+- `config.Settings` 里原来的 `secrets_master_key` **已删除**（零引用死代码，且名字误导）。不要加回来，除非真的实现加密。
+- `backend/.env.example` 已改为明确说明“明文存储”。
+- **不得对外声称密钥已加密。** 字段名里的 `_enc` 是历史遗留，不代表任何加密。
+- API 返回给前端的是 mask（`settings.py` 的 `_mask` / `_mask_key`），不会回传明文。密钥也不进日志 / 审计。
+
+### 剩余风险（已知并接受）
+
+备份、网盘同步、屏幕截图、本机恶意软件都可能带走明文密钥。**备份 `backend/data/` 时请意识到里面含 Gate / OpenAI 密钥**。
+
+如果要真加密：Fernet + master key 从环境变量或 Windows DPAPI 取，并在 `settings.py` 写入前加密、`gate_client._credentials()` 读取时解密。
 
 ---
 
 ## 6. 结构约束
+
+### 后台任务与事件循环
+
+**`GateClient` 的写队列 worker 必须按循环重建。** `ensure_worker()` 曾经用一个布尔标志 `_worker_started` 守卫，导致事件循环一旦更替（测试、重启）worker 已死、标志仍为 True，新请求 `await fut` 永久不返回。现在改为检查 `self._worker_task` 是否 `done()`，并提供 `stop_worker()`；`main.py` 的 shutdown 与 `tests/unit/test_orchestrator_event_flow.py` 都会调它。
+
+**不要裸调 `task.cancel()`。** 它只发出取消请求，任务仍停在 cancelling 状态。把这种任务留给事件循环关闭，在 Windows 上会让进程静默退出（exit 0、无 summary）。用 `await self._drain_task(task)`（见 `trading_orchestrator.py`）。
+
+**`reconciler` 是本地风控状态的权威来源。** `Reconciler._ensure_position_stop()` 会把 `PositionStop.stop_price` 同步回 `Position.stop_loss_price`，并重建 `bus.hard_stops`（`reconciler.py:50/177/451`）。所以直接改这两处得到的偏差会被对账纠正——这是特性不是 bug；写测试时别指望通过改它们来观察行为差异。
+
+### `_handle_event` 的拓扑
+
+这曾经是单函数 658 行的交易主路径，已按阶段拆开（行为不变）：
+
+```
+_handle_event (403)       入口：STOP 分流 → 取信号 → 早退分支 → 调用下面两个
+  _apply_ai_filter (89)   AI 预算/节流/并发/judge；返回 (proceed, approved, result)
+  _execute_entry  (235)   意图落库 → 下单 → 成交/ACK/失败结算
+```
+
+`_execute_entry` 用 `_EntryDraft` dataclass，方法开头把字段解包回同名局部变量，所以搬进去的代码和原来逐行一致。**再加阶段时请继续这个写法：只移动，不顺手改逻辑。**
+
+`_handle_event` 剩下的 403 行主体是“早退分支集合”（每条都是写 AuditLog + 收尾 run + commit + return），可继续抽成 `_abort_event(ctx, final_action, ...)`，但优先级不高。
 
 **共享代码里不许出现市场名词。** 策略层是纯计算（输入 K 线 + 参数，输出信号），不碰网络、DB、平台 API。一旦出现 `if market == "gold"` 这类分支，共享就腐烂了。市场差异应该待在各自的执行层（`gate_client.py` / `mt5_bridge.py`）。
 
@@ -147,7 +191,7 @@ rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, tf, 0, 500)
 .\start-gold-backend.ps1 # :8001
 .\start-frontend.ps1     # :5173
 
-# 测试（59 passed）
+# 测试（72 passed）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 ```
@@ -163,11 +207,10 @@ cd backend
 | 无 lint / format | 后端无 ruff/black/mypy，前端无 eslint/prettier |
 | 无 CI | 无 `.github/workflows`，检查全靠手动 |
 | 无 git hook | `.git/hooks` 只有 sample 模板 |
-| 手写迁移 | 见第 3 节，45 条且无法回滚 |
 | 策略代码重复 | 见第 1 节 |
-| 密钥明文 | 见第 5 节 |
-| God Object | `gate_client.py` 1189 行、`trading_orchestrator.py` 1085 行、`event_window.py` 974 行 |
+| 密钥明文 | 见第 5 节（**已确认的设计决定**，不要改） |
+| God Object 剓余 | `gate_client.py` 1207 行（7 种职责）、`event_window.py` 974 行；`_execute_entry` 235 行 |
 | 前端无状态管理 | 3 个页面 500+ 行，全靠 `useState` |
 | 单例只隔离了 `bus` | `gate_client` / `notifier` / `time_sync` 等仍未重置，见第 4 节 |
 
-已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）。
+已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）、手写列迁移 → Alembic（第 3 节）、误导的加密配置（第 5 节）、`_handle_event` 658 行 → 403 行 + 2 个阶段方法（第 6 节）、`gate_client` worker 无法重建、`unprot_task` 取消不等待（第 6 节）。

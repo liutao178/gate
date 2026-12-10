@@ -61,15 +61,33 @@ class GateClient:
         self._mock_positions: list[dict[str, Any]] = []
         self._funding_cache: dict[str, dict[str, Any]] = {}
         self._write_queue: asyncio.PriorityQueue[WriteRequest] = asyncio.PriorityQueue()
-        self._worker_started = False
+        self._worker_task: Optional[asyncio.Task] = None
         self._open_orders: dict[str, dict[str, Any]] = {}  # client_order_id -> exchange meta
         self._429_timestamps: list[float] = []
         self.key_permissions: dict[str, Any] = {}
 
     async def ensure_worker(self) -> None:
-        if not self._worker_started:
-            self._worker_started = True
-            asyncio.create_task(self._write_worker())
+        """Start the serialized write worker if it is not alive in the current event loop.
+
+        The worker is a long-lived `while True` task that owns every exchange write. It must be
+        re-created whenever the task is gone: an asyncio task is bound to the loop that created
+        it, so a stale boolean flag would leave callers awaiting a future nobody ever resolves
+        (hangs forever) after a loop restart — which is exactly what a second test gets.
+        """
+        if self._worker_task is not None and not self._worker_task.done():
+            return
+        self._worker_task = asyncio.create_task(self._write_worker())
+
+    async def stop_worker(self) -> None:
+        """Stop the write worker (application shutdown, and between tests)."""
+        task, self._worker_task = self._worker_task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     def _credentials(self, settings: SystemSetting) -> tuple[Optional[str], Optional[str], str]:
         if settings.execution_mode == "LIVE":

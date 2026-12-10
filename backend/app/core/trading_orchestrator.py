@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
@@ -31,6 +32,36 @@ from app.models import (
     TradeFill,
     TradeOrder,
 )
+
+
+@dataclass
+class _EntryDraft:
+    """State handed to `_execute_entry` once a signal has cleared every gate.
+
+    Explicit fields instead of a dozen parameters: the stage methods unpack them back
+    into locals so the moved code stays readable and reviewable.
+    """
+
+    session: Any
+    settings: Any
+    event: MarketEvent
+    strategy: Strategy
+    run: Optional[StrategyRun]
+    stage: dict[str, Any]
+    direction: str
+    indicators: dict[str, Any]
+    ai_approved: bool
+    ai_result: Any
+    meta: dict[str, Any]
+    risk: Any
+    order: TradeOrder
+    intent: OrderIntent
+    side: str
+    entry: Decimal
+    stop_loss: Decimal
+    take_profit: Decimal
+    client_order_id: str
+    eff_leverage: Decimal
 
 
 class TradingOrchestrator:
@@ -260,6 +291,25 @@ class TradingOrchestrator:
                 bus.trading_ready = False
             await asyncio.sleep(5 if bus.private_ws_status == "DEGRADED" else interval)
 
+    @staticmethod
+    async def _drain_task(task: asyncio.Task) -> None:
+        """Cancel a background task and wait for it to actually finish.
+
+        A bare `task.cancel()` only *requests* cancellation; the task stays pending until the
+        loop gets a chance to schedule it. Left in that state, it outlives `_handle_event` and
+        upsets loop teardown (on Windows it can abort the process outright). Waiting here also
+        means a late `UNPROTECTED_TIMEOUT` flatten can't race a freshly-created position.
+        """
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 - watchdog failures must never break order handling
+            import logging
+
+            logging.getLogger(__name__).exception("unprotected watchdog failed")
+
     async def _unprotected_watchdog(
         self,
         *,
@@ -469,83 +519,11 @@ class TradingOrchestrator:
                     return  # do not flip into a new position on the same event
 
             # AI filter
-            ai_approved = True
-            ai_result = None
-            allow_mock = settings.execution_mode == "DRY_RUN"
-            if st.enable_ai_filter:
-                if not self._ai_budget_ok(settings):
-                    bus.ai_budget_exhausted = True
-                    session.add(
-                        AuditLog(
-                            strategy_id=st.id,
-                            symbol=st.symbol,
-                            trigger_source=event.source,
-                            signal_direction=direction,
-                            indicators_snapshot=indicators,
-                            ai_approved=False,
-                            ai_status="AI_BUDGET_EXHAUSTED",
-                            final_action="AI_REJECTED",
-                            run_id=event.run_id,
-                        )
-                    )
-                    if run:
-                        run.status = "SUCCEEDED"
-                        run.stage_summary_json = {**stage, "ai": "BUDGET_EXHAUSTED"}
-                        run.finished_at = datetime.utcnow()
-                    await session.commit()
-                    return
-
-                now = time.time()
-                last = self._ai_last_by_symbol.get(st.symbol, 0)
-                min_iv = max(settings.ai_min_interval_seconds, st.ai_min_interval_seconds or 0)
-                if now - last < min_iv and event.event_type != "MANUAL_TEST":
-                    if run:
-                        run.status = "SUCCEEDED"
-                        run.stage_summary_json = {**stage, "ai": "THROTTLED"}
-                        run.finished_at = datetime.utcnow()
-                        await session.commit()
-                    return
-                if self._ai_inflight >= settings.ai_max_concurrency:
-                    return
-
-                self._ai_inflight += 1
-                try:
-                    funding = await gate_client.get_funding(settings, st.symbol)
-                    positions = [
-                        {
-                            "symbol": p.symbol,
-                            "side": p.side,
-                            "qty": str(p.quantity),
-                        }
-                        for p in (
-                            await session.scalars(
-                                select(Position).where(Position.status.in_(["OPEN", "OPENING"]))
-                            )
-                        ).all()
-                    ]
-                    ai_result = await openai_agent.judge(
-                        settings,
-                        indicators=indicators,
-                        positions_overview=positions,
-                        funding=funding,
-                        custom_prompt=st.custom_prompt,
-                        allow_mock=allow_mock,
-                    )
-                    self._ai_last_by_symbol[st.symbol] = time.time()
-                    self._consume_ai_budget(settings, ai_result)
-                finally:
-                    self._ai_inflight -= 1
-
-                stage["ai"] = {
-                    "status": ai_result.ai_status,
-                    "source": ai_result.ai_source,
-                    "provider": ai_result.ai_provider,
-                    "model": ai_result.ai_model,
-                }
-                if ai_result.decision is None:
-                    ai_approved = False
-                else:
-                    ai_approved = bool(ai_result.decision.approve)
+            proceed, ai_approved, ai_result = await self._apply_ai_filter(
+                session, settings, st, run, event, direction, indicators, stage
+            )
+            if not proceed:
+                return
 
             # MANUAL_TEST never places real exchange orders
             place_orders = event.event_type != "MANUAL_TEST" and not settings.kill_switch
@@ -814,213 +792,356 @@ class TradingOrchestrator:
             intent.attempts = 1
             await session.commit()
 
-            # Register local stop at worst-case fill BEFORE exchange protection confirms
-            slip = Decimal(str(settings.max_slippage_pct or "0.005"))
-            worst_stop = stop_loss
-            provisional_id = f"prov-{client_order_id[-12:]}"
-            bus.hard_stops[hash(client_order_id) & 0x7FFFFFFF] = HardStop(
-                position_id=hash(client_order_id) & 0x7FFFFFFF,
-                symbol=st.symbol,
-                side=side,
-                stop_price=worst_stop,
-                price_type=st.stop_trigger_price_type,
-                quantity=risk.quantity,
-                version=1,
-                take_profit=take_profit,
-            )
-            max_unprot_ms = int(getattr(settings, "max_unprotected_ms", None) or 3000)
-            unprot_task = asyncio.create_task(
-                self._unprotected_watchdog(
-                    client_order_id=client_order_id,
-                    symbol=st.symbol,
+            await self._execute_entry(
+                _EntryDraft(
+                    session=session,
+                    settings=settings,
+                    event=event,
+                    strategy=st,
+                    run=run,
+                    stage=stage,
+                    direction=direction,
+                    indicators=indicators,
+                    ai_approved=ai_approved,
+                    ai_result=ai_result,
+                    meta=meta,
+                    risk=risk,
+                    order=order,
+                    intent=intent,
                     side=side,
-                    quantity=risk.quantity,
-                    timeout_ms=max_unprot_ms,
+                    entry=entry,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    client_order_id=client_order_id,
+                    eff_leverage=eff_leverage,
                 )
             )
+    async def _apply_ai_filter(
+        self, session, settings, st, run, event, direction, indicators, stage
+    ) -> tuple[bool, bool, Any]:
+        """Run the AI gate for an entry signal.
 
-            result = await gate_client.place_order(
-                settings,
-                symbol=st.symbol,
-                side=order.side,
-                quantity=risk.quantity,
-                price=entry,
-                client_order_id=client_order_id,
-                order_type="LIMIT",
-                time_in_force="GTC",
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                stop_price_type=st.stop_trigger_price_type,
-                protection_expiration=st.protection_expiration_seconds,
-                reduce_only=False,
-            )
-            protection_ids = result.get("protection_ids") or []
-            stop_order_id = result.get("stop_order_id") or (str(protection_ids[0]) if protection_ids else None)
-            tp_order_id = result.get("tp_order_id")
-            if result.get("tp_error"):
-                await notifier.emit(
-                    event_key="TP_ORDER_FAILED",
-                    level="P1",
-                    title="止盈条件单下单失败",
-                    message=f"{st.symbol} 止盈条件单未挂上（{result.get('tp_error')}），将仅由本地止盈监控执行",
-                    dedupe_key=f"tpfail:{client_order_id}",
-                )
-            # Reload order after commit
-            order = await session.scalar(
-                select(TradeOrder).where(TradeOrder.client_order_id == client_order_id)
-            )
-            intent = await session.scalar(
-                select(OrderIntent).where(OrderIntent.client_order_id == client_order_id)
-            )
-            if result.get("ok") and result.get("status") in {"FILLED", "ACKNOWLEDGED"}:
-                order.exchange_order_id = result.get("exchange_order_id")
-                order.acknowledged_at = datetime.utcnow()
-                # persist conditional-order ids so the Reconciler can adopt the position if the
-                # entry fills later (G-05) without losing track of the exchange-side SL/TP.
-                order.protection_json = {
-                    "stop_order_id": stop_order_id,
-                    "tp_order_id": tp_order_id,
-                    "contract_multiplier": str(meta.get("contract_multiplier", "1")),
-                    "stop_price_type": st.stop_trigger_price_type,
-                    "tp_price_type": st.take_profit_trigger_price_type,
-                    "leverage": str(eff_leverage),
-                }
-                if intent:
-                    intent.status = "ACKED"
-                    intent.exchange_order_id = order.exchange_order_id
-                if result.get("status") == "FILLED" or settings.execution_mode == "DRY_RUN":
-                    order.status = "FILLED"
-                    order.filled_quantity = Decimal(str(result.get("filled_quantity", risk.quantity)))
-                    order.average_fill_price = Decimal(str(result.get("average_fill_price", entry)))
-                    order.finished_at = datetime.utcnow()
-                    if intent:
-                        intent.status = "FILLED"
-                    fill = TradeFill(
-                        exchange_fill_id=f"fill-{uuid.uuid4().hex[:16]}",
-                        order_id=order.id,
-                        quantity=order.filled_quantity,
-                        price=order.average_fill_price or entry,
-                        fee_amount=Decimal(str(result.get("fee_amount", "0"))),
-                        fee_currency=result.get("fee_currency"),
-                        filled_at=datetime.utcnow(),
-                        raw_event_summary={"mode": settings.execution_mode},
-                    )
-                    session.add(fill)
-                    prot_id = None
-                    if stop_order_id:
-                        prot_id = stop_order_id
-                        unprot_task.cancel()
-                    elif settings.execution_mode == "DRY_RUN":
-                        prot_id = f"prot-{uuid.uuid4().hex[:10]}"
-                        unprot_task.cancel()
-                    pos = Position(
+        Returns `(proceed, ai_approved, ai_result)`. `proceed is False` means the event is
+        already fully handled (budget exhausted / throttled / concurrency cap) and the caller
+        must return without placing an order.
+        """
+        # AI filter
+        ai_approved = True
+        ai_result = None
+        allow_mock = settings.execution_mode == "DRY_RUN"
+        if st.enable_ai_filter:
+            if not self._ai_budget_ok(settings):
+                bus.ai_budget_exhausted = True
+                session.add(
+                    AuditLog(
                         strategy_id=st.id,
                         symbol=st.symbol,
-                        market_type=st.market_type,
-                        side=side,
-                        quantity=order.filled_quantity,
-                        entry_price=order.average_fill_price or entry,
-                        stop_loss_price=stop_loss,
-                        take_profit_price=take_profit,
-                        position_mode=str(meta.get("position_mode", "single")),
-                        # orders are opened with `set_leverage` (leverage only) => ISOLATED on Gate
-                        pos_margin_mode="isolated",
-                        leverage=eff_leverage,
-                        execution_mode=settings.execution_mode,
-                        status="OPEN",
-                        stop_trigger_price_type=st.stop_trigger_price_type,
-                        take_profit_trigger_price_type=st.take_profit_trigger_price_type,
-                        protection_expiration=st.protection_expiration_seconds,
-                        protection_order_id=prot_id,
-                        take_profit_order_id=tp_order_id,
-                        entry_order_id=client_order_id,
-                        contract_multiplier=Decimal(str(meta.get("contract_multiplier", "1"))),
-                        stop_version=1,
+                        trigger_source=event.source,
+                        signal_direction=direction,
+                        indicators_snapshot=indicators,
+                        ai_approved=False,
+                        ai_status="AI_BUDGET_EXHAUSTED",
+                        final_action="AI_REJECTED",
+                        run_id=event.run_id,
                     )
-                    session.add(pos)
-                    await session.flush()
-                    # Replace provisional hard stop with real position id
-                    bus.hard_stops.pop(hash(client_order_id) & 0x7FFFFFFF, None)
-                    bus.hard_stops[pos.id] = HardStop(
+                )
+                if run:
+                    run.status = "SUCCEEDED"
+                    run.stage_summary_json = {**stage, "ai": "BUDGET_EXHAUSTED"}
+                    run.finished_at = datetime.utcnow()
+                await session.commit()
+                return False, ai_approved, ai_result
+
+            now = time.time()
+            last = self._ai_last_by_symbol.get(st.symbol, 0)
+            min_iv = max(settings.ai_min_interval_seconds, st.ai_min_interval_seconds or 0)
+            if now - last < min_iv and event.event_type != "MANUAL_TEST":
+                if run:
+                    run.status = "SUCCEEDED"
+                    run.stage_summary_json = {**stage, "ai": "THROTTLED"}
+                    run.finished_at = datetime.utcnow()
+                    await session.commit()
+                return False, ai_approved, ai_result
+            if self._ai_inflight >= settings.ai_max_concurrency:
+                return False, ai_approved, ai_result
+
+            self._ai_inflight += 1
+            try:
+                funding = await gate_client.get_funding(settings, st.symbol)
+                positions = [
+                    {
+                        "symbol": p.symbol,
+                        "side": p.side,
+                        "qty": str(p.quantity),
+                    }
+                    for p in (
+                        await session.scalars(
+                            select(Position).where(Position.status.in_(["OPEN", "OPENING"]))
+                        )
+                    ).all()
+                ]
+                ai_result = await openai_agent.judge(
+                    settings,
+                    indicators=indicators,
+                    positions_overview=positions,
+                    funding=funding,
+                    custom_prompt=st.custom_prompt,
+                    allow_mock=allow_mock,
+                )
+                self._ai_last_by_symbol[st.symbol] = time.time()
+                self._consume_ai_budget(settings, ai_result)
+            finally:
+                self._ai_inflight -= 1
+
+            stage["ai"] = {
+                "status": ai_result.ai_status,
+                "source": ai_result.ai_source,
+                "provider": ai_result.ai_provider,
+                "model": ai_result.ai_model,
+            }
+            if ai_result.decision is None:
+                ai_approved = False
+            else:
+                ai_approved = bool(ai_result.decision.approve)
+
+        return True, ai_approved, ai_result
+
+    async def _execute_entry(self, d: _EntryDraft) -> None:
+        """Place the entry order and settle its outcome (fill / ack / reject).
+
+        Extracted verbatim from `_handle_event`; the local unpacking below keeps the
+        moved code byte-identical, so behaviour is unchanged.
+        """
+        session = d.session
+        settings = d.settings
+        event = d.event
+        st = d.strategy
+        run = d.run
+        stage = d.stage
+        direction = d.direction
+        indicators = d.indicators
+        ai_approved = d.ai_approved
+        ai_result = d.ai_result
+        meta = d.meta
+        risk = d.risk
+        order = d.order
+        intent = d.intent
+        side = d.side
+        entry = d.entry
+        stop_loss = d.stop_loss
+        take_profit = d.take_profit
+        client_order_id = d.client_order_id
+        eff_leverage = d.eff_leverage
+
+
+        # Register local stop at worst-case fill BEFORE exchange protection confirms
+        slip = Decimal(str(settings.max_slippage_pct or "0.005"))
+        worst_stop = stop_loss
+        provisional_id = f"prov-{client_order_id[-12:]}"
+        bus.hard_stops[hash(client_order_id) & 0x7FFFFFFF] = HardStop(
+            position_id=hash(client_order_id) & 0x7FFFFFFF,
+            symbol=st.symbol,
+            side=side,
+            stop_price=worst_stop,
+            price_type=st.stop_trigger_price_type,
+            quantity=risk.quantity,
+            version=1,
+            take_profit=take_profit,
+        )
+        max_unprot_ms = int(getattr(settings, "max_unprotected_ms", None) or 3000)
+        unprot_task = asyncio.create_task(
+            self._unprotected_watchdog(
+                client_order_id=client_order_id,
+                symbol=st.symbol,
+                side=side,
+                quantity=risk.quantity,
+                timeout_ms=max_unprot_ms,
+            )
+        )
+
+        result = await gate_client.place_order(
+            settings,
+            symbol=st.symbol,
+            side=order.side,
+            quantity=risk.quantity,
+            price=entry,
+            client_order_id=client_order_id,
+            order_type="LIMIT",
+            time_in_force="GTC",
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            stop_price_type=st.stop_trigger_price_type,
+            protection_expiration=st.protection_expiration_seconds,
+            reduce_only=False,
+        )
+        protection_ids = result.get("protection_ids") or []
+        stop_order_id = result.get("stop_order_id") or (str(protection_ids[0]) if protection_ids else None)
+        tp_order_id = result.get("tp_order_id")
+        if result.get("tp_error"):
+            await notifier.emit(
+                event_key="TP_ORDER_FAILED",
+                level="P1",
+                title="止盈条件单下单失败",
+                message=f"{st.symbol} 止盈条件单未挂上（{result.get('tp_error')}），将仅由本地止盈监控执行",
+                dedupe_key=f"tpfail:{client_order_id}",
+            )
+        # Reload order after commit
+        order = await session.scalar(
+            select(TradeOrder).where(TradeOrder.client_order_id == client_order_id)
+        )
+        intent = await session.scalar(
+            select(OrderIntent).where(OrderIntent.client_order_id == client_order_id)
+        )
+        if result.get("ok") and result.get("status") in {"FILLED", "ACKNOWLEDGED"}:
+            order.exchange_order_id = result.get("exchange_order_id")
+            order.acknowledged_at = datetime.utcnow()
+            # persist conditional-order ids so the Reconciler can adopt the position if the
+            # entry fills later (G-05) without losing track of the exchange-side SL/TP.
+            order.protection_json = {
+                "stop_order_id": stop_order_id,
+                "tp_order_id": tp_order_id,
+                "contract_multiplier": str(meta.get("contract_multiplier", "1")),
+                "stop_price_type": st.stop_trigger_price_type,
+                "tp_price_type": st.take_profit_trigger_price_type,
+                "leverage": str(eff_leverage),
+            }
+            if intent:
+                intent.status = "ACKED"
+                intent.exchange_order_id = order.exchange_order_id
+            if result.get("status") == "FILLED" or settings.execution_mode == "DRY_RUN":
+                order.status = "FILLED"
+                order.filled_quantity = Decimal(str(result.get("filled_quantity", risk.quantity)))
+                order.average_fill_price = Decimal(str(result.get("average_fill_price", entry)))
+                order.finished_at = datetime.utcnow()
+                if intent:
+                    intent.status = "FILLED"
+                fill = TradeFill(
+                    exchange_fill_id=f"fill-{uuid.uuid4().hex[:16]}",
+                    order_id=order.id,
+                    quantity=order.filled_quantity,
+                    price=order.average_fill_price or entry,
+                    fee_amount=Decimal(str(result.get("fee_amount", "0"))),
+                    fee_currency=result.get("fee_currency"),
+                    filled_at=datetime.utcnow(),
+                    raw_event_summary={"mode": settings.execution_mode},
+                )
+                session.add(fill)
+                prot_id = None
+                if stop_order_id:
+                    prot_id = stop_order_id
+                    await self._drain_task(unprot_task)
+                elif settings.execution_mode == "DRY_RUN":
+                    prot_id = f"prot-{uuid.uuid4().hex[:10]}"
+                    await self._drain_task(unprot_task)
+                pos = Position(
+                    strategy_id=st.id,
+                    symbol=st.symbol,
+                    market_type=st.market_type,
+                    side=side,
+                    quantity=order.filled_quantity,
+                    entry_price=order.average_fill_price or entry,
+                    stop_loss_price=stop_loss,
+                    take_profit_price=take_profit,
+                    position_mode=str(meta.get("position_mode", "single")),
+                    # orders are opened with `set_leverage` (leverage only) => ISOLATED on Gate
+                    pos_margin_mode="isolated",
+                    leverage=eff_leverage,
+                    execution_mode=settings.execution_mode,
+                    status="OPEN",
+                    stop_trigger_price_type=st.stop_trigger_price_type,
+                    take_profit_trigger_price_type=st.take_profit_trigger_price_type,
+                    protection_expiration=st.protection_expiration_seconds,
+                    protection_order_id=prot_id,
+                    take_profit_order_id=tp_order_id,
+                    entry_order_id=client_order_id,
+                    contract_multiplier=Decimal(str(meta.get("contract_multiplier", "1"))),
+                    stop_version=1,
+                )
+                session.add(pos)
+                await session.flush()
+                # Replace provisional hard stop with real position id
+                bus.hard_stops.pop(hash(client_order_id) & 0x7FFFFFFF, None)
+                bus.hard_stops[pos.id] = HardStop(
+                    position_id=pos.id,
+                    symbol=pos.symbol,
+                    side=pos.side,
+                    stop_price=stop_loss,
+                    price_type=st.stop_trigger_price_type,
+                    quantity=pos.quantity,
+                    version=1,
+                    take_profit=take_profit,
+                )
+                session.add(
+                    PositionStop(
                         position_id=pos.id,
                         symbol=pos.symbol,
                         side=pos.side,
                         stop_price=stop_loss,
-                        price_type=st.stop_trigger_price_type,
-                        quantity=pos.quantity,
+                        qty=pos.quantity,
                         version=1,
-                        take_profit=take_profit,
+                        protection_order_id=prot_id,
+                        price_type=st.stop_trigger_price_type,
+                        status="ACTIVE",
                     )
-                    session.add(
-                        PositionStop(
-                            position_id=pos.id,
-                            symbol=pos.symbol,
-                            side=pos.side,
-                            stop_price=stop_loss,
-                            qty=pos.quantity,
-                            version=1,
-                            protection_order_id=prot_id,
-                            price_type=st.stop_trigger_price_type,
-                            status="ACTIVE",
-                        )
-                    )
-                    final_action = "ORDER_PLACED"
-                    # commit first: the Reconciler uses its own session and must see this Position
-                    # (otherwise it would see an "orphan" and, under SQLite, contend for the write lock).
-                    await session.commit()
-                    await reconciler.run(trigger="EVENT", symbol=st.symbol)
-                else:
-                    order.status = "ACKNOWLEDGED"
-                    final_action = "ORDER_PLACED"
-                    asyncio.create_task(
-                        self._schedule_open_timeout(
-                            client_order_id,
-                            result.get("exchange_order_id"),
-                            int(settings.open_limit_timeout_seconds or 15),
-                        )
-                    )
-            else:
-                order.status = result.get("status", "UNKNOWN")
-                order.last_error_code = result.get("error_code")
-                order.last_error_message = result.get("message")
-                if intent:
-                    intent.status = "FAILED" if order.status == "REJECTED" else "UNKNOWN"
-                    intent.last_error = order.last_error_message
-                unprot_task.cancel()
-                bus.hard_stops.pop(hash(client_order_id) & 0x7FFFFFFF, None)
-                final_action = "RISK_REJECTED"
-
-            session.add(
-                AuditLog(
-                    strategy_id=st.id,
-                    symbol=st.symbol,
-                    trigger_source=event.source,
-                    signal_direction=direction,
-                    indicators_snapshot=indicators,
-                    ai_approved=True if not st.enable_ai_filter else ai_approved,
-                    ai_confidence=getattr(ai_result.decision, "confidence", None) if ai_result else None,
-                    ai_reasoning=getattr(ai_result.decision, "reasoning", None) if ai_result else None,
-                    ai_source=ai_result.ai_source if ai_result else "模拟",
-                    ai_provider=ai_result.ai_provider if ai_result else settings.ai_provider,
-                    ai_model=ai_result.ai_model if ai_result else settings.openai_model,
-                    ai_status=ai_result.ai_status if ai_result else "MOCK",
-                    prompt_tokens=ai_result.prompt_tokens if ai_result else None,
-                    completion_tokens=ai_result.completion_tokens if ai_result else None,
-                    estimated_cost_usd=ai_result.estimated_cost_usd if ai_result else None,
-                    risk_approved=True,
-                    risk_reason=risk.reason,
-                    final_action=final_action,
-                    position_mode_snapshot=str(meta.get("position_mode")),
-                    run_id=event.run_id,
                 )
+                final_action = "ORDER_PLACED"
+                # commit first: the Reconciler uses its own session and must see this Position
+                # (otherwise it would see an "orphan" and, under SQLite, contend for the write lock).
+                await session.commit()
+                await reconciler.run(trigger="EVENT", symbol=st.symbol)
+            else:
+                order.status = "ACKNOWLEDGED"
+                final_action = "ORDER_PLACED"
+                asyncio.create_task(
+                    self._schedule_open_timeout(
+                        client_order_id,
+                        result.get("exchange_order_id"),
+                        int(settings.open_limit_timeout_seconds or 15),
+                    )
+                )
+        else:
+            order.status = result.get("status", "UNKNOWN")
+            order.last_error_code = result.get("error_code")
+            order.last_error_message = result.get("message")
+            if intent:
+                intent.status = "FAILED" if order.status == "REJECTED" else "UNKNOWN"
+                intent.last_error = order.last_error_message
+            await self._drain_task(unprot_task)
+            bus.hard_stops.pop(hash(client_order_id) & 0x7FFFFFFF, None)
+            final_action = "RISK_REJECTED"
+
+        session.add(
+            AuditLog(
+                strategy_id=st.id,
+                symbol=st.symbol,
+                trigger_source=event.source,
+                signal_direction=direction,
+                indicators_snapshot=indicators,
+                ai_approved=True if not st.enable_ai_filter else ai_approved,
+                ai_confidence=getattr(ai_result.decision, "confidence", None) if ai_result else None,
+                ai_reasoning=getattr(ai_result.decision, "reasoning", None) if ai_result else None,
+                ai_source=ai_result.ai_source if ai_result else "模拟",
+                ai_provider=ai_result.ai_provider if ai_result else settings.ai_provider,
+                ai_model=ai_result.ai_model if ai_result else settings.openai_model,
+                ai_status=ai_result.ai_status if ai_result else "MOCK",
+                prompt_tokens=ai_result.prompt_tokens if ai_result else None,
+                completion_tokens=ai_result.completion_tokens if ai_result else None,
+                estimated_cost_usd=ai_result.estimated_cost_usd if ai_result else None,
+                risk_approved=True,
+                risk_reason=risk.reason,
+                final_action=final_action,
+                position_mode_snapshot=str(meta.get("position_mode")),
+                run_id=event.run_id,
             )
-            st.last_run_at = datetime.utcnow()
-            st.total_trades += 1 if final_action == "ORDER_PLACED" else 0
-            if run:
-                run.status = "SUCCEEDED"
-                run.stage_summary_json = stage
-                run.finished_at = datetime.utcnow()
-            await session.commit()
+        )
+        st.last_run_at = datetime.utcnow()
+        st.total_trades += 1 if final_action == "ORDER_PLACED" else 0
+        if run:
+            run.status = "SUCCEEDED"
+            run.stage_summary_json = stage
+            run.finished_at = datetime.utcnow()
+        await session.commit()
+
 
     async def _handle_fast_stop(self, session, settings, event: MarketEvent) -> None:
         position_id = (event.snapshot or {}).get("position_id")

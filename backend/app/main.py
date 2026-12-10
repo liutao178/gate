@@ -134,6 +134,7 @@ async def lifespan(app: FastAPI):
     await stop_monitor.stop()
     await private_feed.stop()
     await market_feed.stop()
+    await gate_client.stop_worker()
     await notifier.stop()
     global _lock_fh
     if _lock_fh:
