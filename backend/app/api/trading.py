@@ -135,6 +135,46 @@ async def list_orders(
     return ApiResponse(request_id=_rid(), data={"items": data, "page": page, "page_size": page_size})
 
 
+@router.get("/positions", response_model=ApiResponse)
+async def list_positions(
+    page: int = 1,
+    page_size: int = 20,
+    status: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+) -> ApiResponse:
+    """Position history. `/api/trading/overview` only carries OPEN/OPENING/CLOSING rows, so
+    closed positions — including legacy ones with unknown close reasons — need their own list."""
+    page_size = min(max(page_size, 1), 100)
+    q = select(Position)
+    if status:
+        q = q.where(Position.status == status)
+    q = q.order_by(Position.id.desc()).offset((page - 1) * page_size).limit(page_size)
+    rows = (await db.scalars(q)).all()
+    items = [
+        {
+            "id": p.id,
+            "strategy_id": p.strategy_id,
+            "symbol": p.symbol,
+            "side": p.side,
+            "status": p.status,
+            "quantity": str(p.quantity),
+            "entry_price": str(p.entry_price),
+            "exit_price": str(p.exit_price) if p.exit_price is not None else None,
+            "stop_loss_price": str(p.stop_loss_price) if p.stop_loss_price is not None else None,
+            "take_profit_price": str(p.take_profit_price) if p.take_profit_price is not None else None,
+            "leverage": str(p.leverage),
+            "contract_multiplier": str(p.contract_multiplier),
+            "execution_mode": p.execution_mode,
+            "realized_pnl": str(p.realized_pnl),
+            "close_reason": p.close_reason,
+            "opened_at": p.opened_at.isoformat() + "Z" if p.opened_at else None,
+            "closed_at": p.closed_at.isoformat() + "Z" if p.closed_at else None,
+        }
+        for p in rows
+    ]
+    return ApiResponse(request_id=_rid(), data={"items": items, "page": page, "page_size": page_size})
+
+
 @router.get("/reconcile-runs", response_model=ApiResponse)
 async def reconcile_runs(
     page: int = 1,

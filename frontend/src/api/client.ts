@@ -42,6 +42,11 @@ export async function getOrders(params: Record<string, unknown> = {}) {
   return data.data;
 }
 
+export async function getPositions(params: Record<string, unknown> = {}) {
+  const { data } = await api.get("/api/trading/positions", { params });
+  return data.data;
+}
+
 export async function getAuditLogs(params: Record<string, unknown> = {}) {
   const { data } = await api.get("/api/trading/audit-logs", { params });
   return data.data;

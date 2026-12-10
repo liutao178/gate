@@ -1,23 +1,37 @@
 import { useEffect, useState } from "react";
 import { Button, Modal, Table, Tabs, Tag, Typography } from "antd";
-import { getAlerts, getAuditLogs, getOrders, getReconcileRuns } from "../api/client";
+import { getAlerts, getAuditLogs, getOrders, getPositions, getReconcileRuns } from "../api/client";
 import { formatDateTime } from "../utils/datetime";
+
+/**
+ * Prices come back as strings carrying float artefacts (`89618.161200000002`) or a fixed
+ * 12-decimal tail (`100000.000000000000`). Trim to the shortest faithful form.
+ */
+function fmtPrice(v: string | null | undefined): string {
+  if (v == null || v === "") return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  return n.toFixed(8).replace(/\.?0+$/, "") || "0";
+}
 
 export default function TradeLogs() {
   const [orders, setOrders] = useState<any[]>([]);
+  const [positions, setPositions] = useState<any[]>([]);
   const [audits, setAudits] = useState<any[]>([]);
   const [reconciles, setReconciles] = useState<any[]>([]);
   const [alerts, setAlerts] = useState<any[]>([]);
   const [snap, setSnap] = useState<any>(null);
 
   const reload = async () => {
-    const [o, a, r, al] = await Promise.all([
+    const [o, p, a, r, al] = await Promise.all([
       getOrders({ page: 1, page_size: 50 }),
+      getPositions({ page: 1, page_size: 50 }),
       getAuditLogs({ page: 1, page_size: 50 }),
       getReconcileRuns({ page: 1, page_size: 50 }),
       getAlerts({ page: 1, page_size: 50 }),
     ]);
     setOrders(o.items || []);
+    setPositions(p.items || []);
     setAudits(a.items || []);
     setReconciles(r.items || []);
     setAlerts(al.items || []);
@@ -50,6 +64,62 @@ export default function TradeLogs() {
                   { title: "模式", dataIndex: "execution_mode" },
                   { title: "限流重试", dataIndex: "rate_limit_retry_count" },
                   { title: "时间", dataIndex: "created_at", render: formatDateTime },
+                ]}
+              />
+            ),
+          },
+          {
+            key: "positions",
+            label: "仓位记录",
+            children: (
+              <Table
+                rowKey="id"
+                dataSource={positions}
+                size="small"
+                columns={[
+                  { title: "ID", dataIndex: "id", width: 60 },
+                  { title: "币种", dataIndex: "symbol" },
+                  { title: "方向", dataIndex: "side" },
+                  {
+                    title: "状态",
+                    dataIndex: "status",
+                    render: (v: string) => (
+                      <Tag color={v === "OPEN" ? "green" : v === "CLOSED" ? "default" : "orange"}>
+                        {v}
+                      </Tag>
+                    ),
+                  },
+                  { title: "数量", dataIndex: "quantity", render: (v: string) => fmtPrice(v) },
+                  { title: "开仓价", dataIndex: "entry_price", render: (v: string) => fmtPrice(v) },
+                  {
+                    title: "平仓价",
+                    dataIndex: "exit_price",
+                    // Legacy rows were closed without a price ever being recorded.
+                    render: (v: string | null) =>
+                      v == null ? <Typography.Text type="secondary">—</Typography.Text> : fmtPrice(v),
+                  },
+                  {
+                    title: "已实现盈亏",
+                    dataIndex: "realized_pnl",
+                    render: (v: string) => (
+                      <span style={{ color: Number(v) < 0 ? "#ff7875" : Number(v) > 0 ? "#73d13d" : undefined }}>
+                        {Number(v).toFixed(4)}
+                      </span>
+                    ),
+                  },
+                  {
+                    title: "平仓原因",
+                    dataIndex: "close_reason",
+                    render: (v: string | null) => {
+                      if (!v) return <Typography.Text type="secondary">—</Typography.Text>;
+                      // UNKNOWN_LEGACY: closed before close reasons were recorded; not an error.
+                      const color = v === "UNKNOWN_LEGACY" ? undefined : v.includes("STOP") || v.includes("LIQ") || v.includes("ADL") ? "red" : "blue";
+                      return <Tag color={color}>{v}</Tag>;
+                    },
+                  },
+                  { title: "模式", dataIndex: "execution_mode" },
+                  { title: "开仓时间", dataIndex: "opened_at", render: formatDateTime },
+                  { title: "平仓时间", dataIndex: "closed_at", render: formatDateTime },
                 ]}
               />
             ),
