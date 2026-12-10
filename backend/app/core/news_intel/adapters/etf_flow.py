@@ -14,7 +14,7 @@ FARSIDE_URL = "https://farside.co.uk/btc/"
 
 async def fetch_btc_etf_flow() -> dict[str, Any]:
     """Best-effort scrape of Farside BTC ETF table. Returns metric payload or raises."""
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=8.0, follow_redirects=True) as client:
         resp = await client.get(FARSIDE_URL, headers={"User-Agent": "gate-boot-newsintel/1.0"})
         resp.raise_for_status()
         text = resp.text

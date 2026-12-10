@@ -21,7 +21,7 @@ async def fetch_fedwatch() -> dict[str, Any]:
     M1: attempt network; if HTML-only / unparsable, raise so caller marks source STALE
     and keeps last known metric.
     """
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=8.0, follow_redirects=True) as client:
         # Prefer a lightweight HEAD/GET health; full parse is fragile — store degraded snapshot.
         resp = await client.get(
             "https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html",

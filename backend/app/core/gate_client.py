@@ -140,7 +140,9 @@ class GateClient:
 
         backoff = backoff_ms if backoff_ms is not None else int(settings.gate_rate_limit_backoff_ms or 200)
         last_exc: Exception | None = None
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        # trust_env=False: a system proxy (or a malformed NO_PROXY like `[::1]`) must never
+        # intercept or break the trading path. Same reasoning as gold-backend/gate_import.py.
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
             for attempt in range(3):
                 try:
                     resp = await client.request(

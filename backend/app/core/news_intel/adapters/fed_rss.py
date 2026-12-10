@@ -115,7 +115,7 @@ def parse_rss(xml_text: str) -> list[FedRssItem]:
 
 
 async def fetch_monetary_rss() -> list[FedRssItem]:
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=12.0, follow_redirects=True) as client:
         resp = await client.get(
             MONETARY_RSS_URL,
             headers={"User-Agent": "gate-boot-newsintel/1.0", "Accept": "application/rss+xml, application/xml, text/xml"},

@@ -65,7 +65,10 @@ class TimeSync:
         for ep in endpoints:
             try:
                 local_before = time.time() * 1000
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                # Clock skew must be measured against the exchange directly, never through a
+                # system proxy — the proxy would add its own latency and can fail outright
+                # when NO_PROXY contains IPv6 forms httpx can't parse (e.g. `[::1]`).
+                async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
                     resp = await client.get(ep)
                     resp.raise_for_status()
                     data = resp.json()

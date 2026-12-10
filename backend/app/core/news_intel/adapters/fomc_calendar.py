@@ -194,7 +194,7 @@ def parse_meetings(html: str, *, years: set[int] | None = None) -> list[dict[str
 
 
 async def fetch_calendar_html() -> str:
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=15.0, follow_redirects=True) as client:
         resp = await client.get(
             FOMC_CALENDAR_URL,
             headers={"User-Agent": "gate-boot-newsintel/1.0"},

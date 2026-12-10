@@ -123,7 +123,9 @@ class Notifier:
     ) -> bool:
         try:
             body = {"level": level, "title": title, "message": message, "payload": payload or {}}
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            # Alerting must not depend on proxy configuration; a webhook that silently
+            # fails is worse than one that reports "unreachable".
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
                 resp = await client.post(url, json=body)
                 return resp.status_code < 400
         except Exception as exc:  # noqa: BLE001
