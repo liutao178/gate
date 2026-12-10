@@ -48,20 +48,31 @@ async def klines(
     candles = bus.get_klines(symbol, timeframe)
     markers = []
     if with_markers:
+        settings = await get_system_settings(db)
+        # Filter by execution_mode: a DRY_RUN chart filled with mock prices must not show
+        # fills that happened on Testnet/Live (their prices come from a different market).
         orders = (
             await db.scalars(
                 select(TradeOrder)
-                .where(TradeOrder.symbol == symbol, TradeOrder.status == "FILLED")
+                .where(
+                    TradeOrder.symbol == symbol,
+                    TradeOrder.status == "FILLED",
+                    TradeOrder.execution_mode == settings.execution_mode,
+                )
                 .order_by(TradeOrder.created_at.desc())
                 .limit(50)
             )
         ).all()
         for o in orders:
+            px = o.average_fill_price if o.average_fill_price is not None else o.price
+            # NEWS_INTEL / cancel-only rows carry no price — nothing to plot.
+            if px is None or Decimal(str(px)) <= 0:
+                continue
             markers.append(
                 {
                     "time": int(o.created_at.timestamp()),
                     "side": o.side,
-                    "price": str(o.average_fill_price or o.price or 0),
+                    "price": str(px),
                     "exec_channel": o.exec_channel,
                 }
             )
