@@ -123,6 +123,16 @@ export const RISK_REASON_LABEL: LabelMap = {
   AI_BUDGET_EXHAUSTED: "AI 预算已用尽",
   NEWS_WINDOW_BLOCK: "处于新闻风控窗口",
   NEWS_BLOCK: "处于新闻风控窗口",
+  REVERSE_SIGNAL_EXIT: "信号反向，已先平仓",
+  LOCAL_STOP: "本地止损",
+  LOCAL_TP: "本地止盈",
+  // 以下不是 `RiskGuard` 的拒绝码，而是“没走到下单/被环境挡住”时写在同一列的说明。
+  TRADE_REJECTED_MOCK_MARKET: "仿真行情下不允许真实下单",
+  POSITION_MODE_UNSUPPORTED: "交易所持仓模式与当前配置不匹配",
+  LEVERAGE_SET_FAILED: "杠杆设置失败",
+  OK_ANALYSIS_ONLY: "仅分析，不实际下单",
+  CONFIRM_LIVE: "切到实盘需要人工确认",
+  "news_intel.window_enter": "新闻事件窗开启",
 };
 
 /** 策略信号原因码 → 人话。 */
@@ -241,6 +251,27 @@ export const CLOSE_REASON_LABEL: LabelMap = {
   LIQ_CRITICAL: "距强平过近，降仓",
   UNKNOWN_LEGACY: "历史数据（未记录原因）",
 };
+
+/**
+ * 拆分风控 / 平仓原因（`risk_reason` 列的取值）。
+ *
+ * 这一列不是纯代码：可能是 `KILL_SWITCH`，也可能是 `STOP_LOSS_LOCAL pnl=-1.2285`、
+ * `severity=A`。代码段调表翻译，参数段原样保留（长小数收尾只留 4 位）。
+ */
+export function splitReason(code: unknown): { head: string; rest: string; text?: string } {
+  if (code == null || code === "") return { head: "", rest: "" };
+  const s = String(code);
+  const head = s.split(/\s+/, 1)[0];
+  const rest = s.slice(head.length).replace(/(\d+\.\d{4})\d+/g, "$1");
+  return { head, rest, text: RISK_REASON_LABEL[head] ?? CLOSE_REASON_LABEL[head] };
+}
+
+/** 原因列直接可用的单行文本（代码翻中文，参数跟在后面）。 */
+export function reasonLabel(code: unknown): string {
+  const { head, rest, text } = splitReason(code);
+  if (!head) return "-";
+  return `${text ?? head}${rest}`;
+}
 
 /** 对账触发方式（`reconciliation_runs.trigger`）。 */
 export const RECONCILE_TRIGGER_LABEL: LabelMap = {

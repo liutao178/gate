@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
-import { Button, Modal, Table, Tabs, Tag, Typography } from "antd";
+import { Button, Table, Tabs, Tag, Typography } from "antd";
 import { getAlerts, getAuditLogs, getOrders, getPositions, getReconcileRuns } from "../api/client";
+import DecisionSnapshotModal from "../components/DecisionSnapshotModal";
 import { formatDateTime } from "../utils/datetime";
+import { fmtPrice } from "../utils/number";
 import {
   ALERT_EVENT_LABEL,
   ALERT_LEVEL_LABEL,
@@ -15,22 +17,11 @@ import {
   ORDER_STATUS_TONE,
   POSITION_STATUS_LABEL,
   RECONCILE_TRIGGER_LABEL,
-  RISK_REASON_LABEL,
   TIF_LABEL,
   TONE_COLOR,
   label,
+  reasonLabel,
 } from "../utils/labels";
-
-/**
- * Prices come back as strings carrying float artefacts (`89618.161200000002`) or a fixed
- * 12-decimal tail (`100000.000000000000`). Trim to the shortest faithful form.
- */
-function fmtPrice(v: string | null | undefined): string {
-  if (v == null || v === "") return "—";
-  const n = Number(v);
-  if (!Number.isFinite(n)) return String(v);
-  return n.toFixed(8).replace(/\.?0+$/, "") || "0";
-}
 
 /**
  * 中文名 + 原代码悬浮提示。
@@ -204,7 +195,14 @@ export default function TradeLogs() {
                   { title: "AI来源", dataIndex: "ai_source" },
                   { title: "供应商", dataIndex: "ai_provider" },
                   { title: "模型", dataIndex: "ai_model" },
-                  { title: "风控", dataIndex: "risk_reason", render: (v: string | null) => (v ? <Zh code={v} map={RISK_REASON_LABEL} /> : "-") },
+                  {
+                    title: "风控",
+                    dataIndex: "risk_reason",
+                    // 这一列可能是纯拒绝码，也可能是“代码 + 参数”（`LOCAL_STOP pnl=…`），
+                    // 统一走 `reasonLabel`：代码翻中文，参数保留，悬停可看原文。
+                    render: (v: string | null) =>
+                      v ? <span title={v}>{reasonLabel(v)}</span> : "-",
+                  },
                   {
                     title: "详情",
                     render: (_, row) => (
@@ -261,26 +259,7 @@ export default function TradeLogs() {
           },
         ]}
       />
-      <Modal open={!!snap} onCancel={() => setSnap(null)} onOk={() => setSnap(null)} width={720} title="决策快照">
-        {snap && (
-          <pre style={{ whiteSpace: "pre-wrap", maxHeight: 480, overflow: "auto" }}>
-            {JSON.stringify(
-              {
-                indicators: snap.indicators_snapshot,
-                ai_reasoning: snap.ai_reasoning,
-                ai_confidence: snap.ai_confidence,
-                ai_source: snap.ai_source,
-                ai_provider: snap.ai_provider,
-                ai_model: snap.ai_model,
-                risk_reason: snap.risk_reason,
-                final_action: snap.final_action,
-              },
-              null,
-              2
-            )}
-          </pre>
-        )}
-      </Modal>
+      <DecisionSnapshotModal snap={snap} onClose={() => setSnap(null)} />
     </div>
   );
 }
