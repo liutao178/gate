@@ -8,6 +8,11 @@
 #   .\start-all.ps1 -Force              # kill ports first, then start
 #   .\start-all.ps1 -ShowWindows        # visible PowerShell per service (debug)
 #   .\stop-all.ps1
+#
+# Windows 10 note: start-all.cmd wraps this file with -ExecutionPolicy Bypass, so a
+# default Restricted/AllSigned machine can still launch it by double-clicking.
+# Keep this file pure ASCII: Windows PowerShell 5.1 reads BOM-less scripts with the
+# system ANSI code page (GBK on Chinese Windows), which mangles any non-ASCII byte.
 
 param(
   [switch]$NoGold,
@@ -23,13 +28,29 @@ $LogDir = Join-Path $RunDir "logs"
 $PidFile = Join-Path $RunDir "pids.json"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
+# Get-NetTCPConnection is present on Windows 8+ but missing on stripped-down images and
+# was absent before PowerShell 3.0. Fall back to parsing netstat so the launcher never
+# dies with "command not found" on an otherwise healthy machine.
+function Get-ListenerPids([int]$Port) {
+  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+    return @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty OwningProcess -Unique)
+  }
+  $found = @()
+  foreach ($line in (netstat -ano -p tcp 2>$null)) {
+    if ($line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
+      if ([int]$Matches[1] -eq $Port) { $found += [int]$Matches[2] }
+    }
+  }
+  return @($found | Sort-Object -Unique)
+}
+
 function Test-PortInUse([int]$Port) {
-  return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+  return [bool]((Get-ListenerPids $Port).Count -gt 0)
 }
 
 function Stop-PortListeners([int]$Port) {
-  $pids = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess -Unique
+  $pids = Get-ListenerPids $Port
   foreach ($procId in $pids) {
     if ($procId -and $procId -ne 0) {
       Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
@@ -38,9 +59,24 @@ function Stop-PortListeners([int]$Port) {
   }
 }
 
+function Assert-Python {
+  $py = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $py -or -not $py.Source) {
+    throw "python not found on PATH. Install Python 3.11+ and tick 'Add python.exe to PATH', then open a new terminal."
+  }
+  return $py.Source
+}
+
 function Ensure-GateBackend {
   Set-Location $Root\backend
-  if (-not (Test-Path .\.venv)) { python -m venv .venv }
+  if (-not (Test-Path .\.venv)) {
+    $python = Assert-Python
+    Write-Host "  creating backend venv..." -ForegroundColor DarkGray
+    & $python -m venv .venv
+    if (-not (Test-Path .\.venv\Scripts\python.exe)) {
+      throw "failed to create backend venv. If python is the Microsoft Store stub, install Python from python.org instead."
+    }
+  }
   if (-not $SkipInstall) {
     .\.venv\Scripts\python -m pip install -r requirements.txt
   }
@@ -48,7 +84,14 @@ function Ensure-GateBackend {
 
 function Ensure-GoldBackend {
   Set-Location $Root\gold-backend
-  if (-not (Test-Path .\.venv)) { python -m venv .venv }
+  if (-not (Test-Path .\.venv)) {
+    $python = Assert-Python
+    Write-Host "  creating gold-backend venv..." -ForegroundColor DarkGray
+    & $python -m venv .venv
+    if (-not (Test-Path .\.venv\Scripts\python.exe)) {
+      throw "failed to create gold-backend venv. See the backend error above."
+    }
+  }
   New-Item -ItemType Directory -Force -Path .\data | Out-Null
   if (-not $SkipInstall) {
     .\.venv\Scripts\python -m pip install -r requirements.txt
@@ -143,7 +186,7 @@ if (Test-Path $PidFile) {
 }
 
 if (Test-PortInUse 8000) {
-  Write-Host "  Gate :8000 already running — skip (use -Force to restart)" -ForegroundColor Yellow
+  Write-Host "  Gate :8000 already running - skip (use -Force to restart)" -ForegroundColor Yellow
 } else {
   if ($ShowWindows) {
     Start-ServiceWindow -Title "Gate Backend :8000" -WorkDir "$Root\backend" -Command @"
@@ -164,7 +207,7 @@ if (Test-PortInUse 8000) {
 
 if (-not $NoGold) {
   if (Test-PortInUse 8001) {
-    Write-Host "  Gold :8001 already running — skip (use -Force to restart)" -ForegroundColor Yellow
+    Write-Host "  Gold :8001 already running - skip (use -Force to restart)" -ForegroundColor Yellow
   } else {
     if ($ShowWindows) {
       Start-ServiceWindow -Title "Gold Backend :8001" -WorkDir "$Root\gold-backend" -Command @"
@@ -185,7 +228,7 @@ if (-not $NoGold) {
 }
 
 if (Test-PortInUse 5173) {
-  Write-Host "  Frontend :5173 already running — skip (use -Force to restart)" -ForegroundColor Yellow
+  Write-Host "  Frontend :5173 already running - skip (use -Force to restart)" -ForegroundColor Yellow
 } else {
   if ($ShowWindows) {
     Start-ServiceWindow -Title "Frontend :5173" -WorkDir "$Root\frontend" -Command "npm run dev"
@@ -220,7 +263,7 @@ Write-Host ""
 if ($started.Count -gt 0) {
   Write-Host "Launched: $($started -join ', ')" -ForegroundColor Green
 } else {
-  Write-Host "Nothing new launched — all ports already in use." -ForegroundColor Green
+  Write-Host "Nothing new launched - all ports already in use." -ForegroundColor Green
 }
 Write-Host "  Frontend  http://127.0.0.1:5173"
 Write-Host "  Gate      http://127.0.0.1:8000/health/ready"

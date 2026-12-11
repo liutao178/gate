@@ -1,4 +1,4 @@
-# Gate AI Trader external watchdog — register via Task Scheduler every 1 min.
+# Gate AI Trader external watchdog - register via Task Scheduler every 1 min.
 # Checks heartbeat file; restarts backend if stale > 60s.
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +16,7 @@ function Write-Log($msg) {
 }
 
 if (-not (Test-Path $Heartbeat)) {
-  Write-Log "heartbeat missing — starting backend"
+  Write-Log "heartbeat missing - starting backend"
   Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $BackendScript -WindowStyle Hidden
   exit 0
 }
@@ -24,7 +24,7 @@ if (-not (Test-Path $Heartbeat)) {
 try {
   $ts = [int64](Get-Content $Heartbeat -Raw).Trim()
 } catch {
-  Write-Log "heartbeat unreadable — restart"
+  Write-Log "heartbeat unreadable - restart"
   Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $BackendScript -WindowStyle Hidden
   exit 0
 }
@@ -32,7 +32,7 @@ try {
 $now = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 $age = $now - $ts
 if ($age -gt $StaleMs) {
-  Write-Log "heartbeat stale ${age}ms — restarting backend"
+  Write-Log "heartbeat stale ${age}ms - restarting backend"
   Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
     Where-Object { $_.CommandLine -match 'app\.main|uvicorn.*app\.main' } |
     ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force } catch {} }
