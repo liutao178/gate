@@ -5,13 +5,13 @@
 **依据**：`backend/app`、`frontend/src`、`backend/tests`、`backend/scripts`、`backend/alembic` 源码核对，并整合 `Functional-Spec-v1.0.8.md`（逐模块行为细节）与 `Gate-v1.0.9-防爆仓专项.md`（强平防护设计与 Testnet 验证记录）。  
 **用途**：一份"系统现在能做什么"的完整清单，按功能域列出每项能力、入口、关键参数与状态。需要更细的算法/时序，请跳转到上述两份文档对应章节。
 
-> 核对口径：以核对当天的仓库代码为准，`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q` → **139 passed**。
+> 核对口径：以核对当天的仓库代码为准，`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q` → 应全绿（用例数随改动增长，以实际输出为准，文档里不写死）。
 > 编码约定（含"哪些地方改了不会报错但结果会错"）见根目录 `CLAUDE.md`。
 >
 > **本次核对相对 2026-12-07 稿的主要修正**：数据库迁移改为 Alembic（§3.3/§21/§23）；仪表盘由双重轮询改为 SSE 推送（§1/§18/§20）；新增 `GET /api/trading/positions`、`GET /api/stream`、`klines?with_markers`（§19）；mock 模式启动即生成 500 根种子 K 线（§4）；交易链路与新闻源/告警全部 `trust_env=False`（§13/§14/§15.6/§17）；流水页四 Tab → 五 Tab（§20）；测试 55 → 78，新增 ruff/eslint/CI（§23）；`SECRETS_MASTER_KEY` 已删除（§22.5）；新增缺口 G-26（策略代码两份副本）（§24）。
 >
 > **2026-12-10 追加**：仪表盘事件流改为中文时间线并合并重复事件、附研判结果（`overview.recent_decisions`，§18/§19/§20）；测试 78 → 79（§23）。
-> **2026-12-12 追加**：v1.0.10 行情可靠性（启动回填、降级真取价、自动处置默认开、UNKNOWN 意图释放）与 NewsIntel v1.3（FF 周历、Cointelegraph RSS、数据源开关进设置抽屉），**G-09 / G-11 / G-12 均已闭环**（§24.1）；测试 79 → 139。
+> **2026-12-12 追加**：v1.0.10 行情可靠性（启动回填、降级真取价、自动处置默认开、UNKNOWN 意图释放）与 NewsIntel v1.3（FF 周历、Cointelegraph RSS、数据源开关进设置抽屉），**G-09 / G-11 / G-12 均已闭环**（§24.1）。
 
 ### 状态图例
 
@@ -744,7 +744,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ## 23. 脚本与测试
 
-### 23.1 自动化测试（`backend/tests`，pytest，当前 **139 passed**）
+### 23.1 自动化测试（`backend/tests`，pytest）
 
 `tests/conftest.py` 有 autouse fixture，每个用例前后调 `bus.reset()`（全局单例隔离，避免用例顺序依赖）。
 
@@ -801,15 +801,19 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 > 以下沿用 `Functional-Spec-v1.0.8.md` 第 21 章编号。G-01 ~ G-08（已实现盈亏、交易所侧平仓、出场、残留条件单、迟到成交、WS 入账、Kill Switch 撤单、风控红线）与 G-18（交易日口径）已完成。
 
-### 24.1 仍未解决
+### 24.1 缺口清单
+
+> 分两块：已闭环的保留编号便于对照旧文档，未解决的才是真的欠账。
 
 #### 已闭环（保留编号便于对照旧文档）
 
 | 编号 | 修法 | 验证 |
 | --- | --- | --- |
-| G-09 | ✅ 真实数据源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停） | `docs/NewsIntel-v1.3.md`，28 例测试 |
+| G-09 | ✅ 真实数据源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停） | `docs/NewsIntel-v1.3.md` |
 | G-11 | ✅ K 线启动回填（v1.0.10 §2.1）：300 根 × 4 周期，失败退避重试 | `test_market_feed_history.py` |
 | G-12 | ✅ 降级取真实价（v1.0.10 §2.3）：`raw.last_price/mark_price`，不喂 K 线，仍禁开仓 | 同上 + `_tick_rest` 用例 |
+
+#### 未解决
 
 | 编号 | 缺口 | 影响 |
 | --- | --- | --- |

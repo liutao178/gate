@@ -105,12 +105,12 @@ FF 是**周级**数据 + 4 小时刷新，所以"几小时没拉到"没有任何
 
 ```powershell
 cd backend
-.\.venv\Scripts\python -m pytest tests/unit/test_news_ff_calendar.py -q   # 9 passed
-.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 120 passed
+.\.venv\Scripts\python -m pytest tests/unit/test_news_ff_calendar.py -q
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 .\.venv\Scripts\python -m ruff check app tests scripts
 ```
 
-`tests/unit/test_news_ff_calendar.py`（9 例）：
+`tests/unit/test_news_ff_calendar.py` 覆盖：
 
 - `parse_ff_date` 的偏移换算 / 无效值；
 - 过滤：只留 USD + High/Medium + 白名单；FOMC、演讲、Holiday、EUR、ISM 全被挡；
@@ -187,14 +187,14 @@ macro releases: skipped / FAILED 429 (退避中)
 
 ```powershell
 cd backend
-.\.venv\Scripts\python -m pytest tests/unit/test_news_crypto_rss.py -q   # 8 passed
-.\.venv\Scripts\python -m pytest tests/unit/test_news_settings_api.py -q # 10 passed
-.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 138 passed
+.\.venv\Scripts\python -m pytest tests/unit/test_news_crypto_rss.py -q
+.\.venv\Scripts\python -m pytest tests/unit/test_news_settings_api.py -q
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 ```
 
 覆盖：解析器带描述且去 HTML、单源失败隔离、首次只 bootstrap、新 hack/depeg 入库为 pending 且**无窗口**、
 `auto_window=true` 时确实开 COOLDOWN、重复 guid 与超龄条目被丢弃、普通行情稿不入库、健康行上报；
-以及 `test_news_settings_api.py`（9 例）的 PUT/GET 往返与 `crypto_poll_sec` 下限。
+以及 `test_news_settings_api.py` 的 PUT/GET 往返与 `crypto_poll_sec` 下限。
 
 ### 5.5 评审修复（2026-12-12）
 
@@ -203,7 +203,7 @@ cd backend
 `SettingsIn` 没有这 5 个字段 → PUT 静默丢弃；而 `_mask_settings` 是 `dict(cfg)`，GET 照样把它们
 原样吐出来。于是状态变成“读得到、提交返回成功、值永远不变”——其中 `crypto_rss_auto_window`
 恰好是个危险开关，看起来能开能关，实际挪不动。已补上 5 个字段（`crypto_poll_sec ge=60`、
-`crypto_rss_max_age_hours ge=0`），并新增 `tests/unit/test_news_settings_api.py`（9 例）覆盖
+`crypto_rss_max_age_hours ge=0`），并新增 `tests/unit/test_news_settings_api.py` 覆盖
 schema → `save_settings` → `load_settings` → mask 全链路；已反向验证：删掉字段时 3 条用例直接失败。
 
 **② FF 陈旧阈值与自己的刷新间隔不匹配**

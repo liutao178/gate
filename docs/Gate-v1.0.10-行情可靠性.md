@@ -281,12 +281,12 @@ CLAUDE.md §1 要求 `backend/` 与 `gold-backend/` 的 `strategy_engine.py` / `
 
 ```powershell
 cd backend
-.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q     # 111 passed
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 .\.venv\Scripts\python -m ruff check app tests scripts
 cd ..\frontend; npm run typecheck; npm run lint
 ```
 
-`tests/unit/test_market_feed_history.py`（26 例）覆盖：
+`tests/unit/test_market_feed_history.py` 覆盖：
 
 - `merge_klines` 的追加 / 去重 / 拒绝改写历史；
 - 回填覆盖 4 个周期、单周期失败不影响其他、`mock_market` 不发请求；

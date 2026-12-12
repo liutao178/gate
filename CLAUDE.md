@@ -311,7 +311,7 @@ cd backend
 .\start-gold-backend.ps1 # :8001
 .\start-frontend.ps1     # :5173
 
-# 测试（111 passed）
+# 测试（用例数随改动增长，以输出为准）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 
