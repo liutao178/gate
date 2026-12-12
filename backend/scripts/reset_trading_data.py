@@ -79,13 +79,13 @@ def _counts(conn: sqlite3.Connection, tables: list[str]) -> dict[str, int]:
     return out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Reset trading history, keep configuration.")
     ap.add_argument("--yes", action="store_true", help="actually delete (default is a dry run)")
     ap.add_argument("--keep-news", action="store_true", help="leave NewsIntel capture tables alone")
     ap.add_argument("--db", default=str(DEFAULT_DB), help="database path")
     ap.add_argument("--no-backup", action="store_true", help="skip the safety copy")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     db = Path(args.db)
     if not db.exists():
