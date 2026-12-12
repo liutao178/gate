@@ -84,6 +84,15 @@ class SettingsIn(BaseModel):
     window_archive_hour: Optional[int] = None
     fed_fomc_enabled: Optional[bool] = None
     fed_rss_enabled: Optional[bool] = None
+    # Macro releases (adapters/economic_calendar.py) and crypto flash news (adapters/crypto_rss.py).
+    # `save_settings` drops unknown keys and Pydantic drops undeclared fields, so every key that
+    # `DEFAULTS` knows about and the GET returns must be declared here — otherwise a PUT answers 200
+    # and changes nothing (docs/NewsIntel-v1.3 §6).
+    ff_calendar_enabled: Optional[bool] = None
+    crypto_rss_enabled: Optional[bool] = None
+    crypto_poll_sec: Optional[int] = Field(default=None, ge=60)
+    crypto_rss_auto_window: Optional[bool] = None
+    crypto_rss_max_age_hours: Optional[float] = Field(default=None, ge=0)
     news_poll_sec: Optional[int] = None
 
 

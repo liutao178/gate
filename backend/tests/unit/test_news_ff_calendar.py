@@ -167,7 +167,8 @@ async def test_calendar_trust_notices_a_rotting_ff_source(session, monkeypatch):
     rt._calendar_ok_at = now  # the tick itself is healthy
     cfg = {"stale_after_hours": 6, "calendar_poll_min": 60, "ff_calendar_enabled": True}
 
-    session.add(NiSourceHealth(source=ec.SOURCE, state="STALE", last_ok_at=now - timedelta(hours=8)))
+    # horizon = max(stale_after_hours(6), 2 x REFRESH_SEC(4h)) = 8h, so 9h is a real rot
+    session.add(NiSourceHealth(source=ec.SOURCE, state="STALE", last_ok_at=now - timedelta(hours=9)))
     await session.commit()
 
     await rt._update_trust(session, cfg, now)
@@ -183,6 +184,14 @@ async def test_calendar_trust_notices_a_rotting_ff_source(session, monkeypatch):
     await session.commit()
     emitted.clear()
     await rt._update_trust(session, cfg, now)
+    assert runtime_mod.bus.news_intel["data_trust"] == "OK" and emitted == []
+
+    # The horizon is tied to the source's own 4h refresh, not to `stale_after_hours`: with the knob
+    # lowered to 3h a 4.5h-old success is still normal, not "stopped updating".
+    stale_row.last_ok_at = now - timedelta(hours=4.5)
+    await session.commit()
+    emitted.clear()
+    await rt._update_trust(session, {**cfg, "stale_after_hours": 3}, now)
     assert runtime_mod.bus.news_intel["data_trust"] == "OK" and emitted == []
 
     # A disabled FF source must not drag the whole calendar down.

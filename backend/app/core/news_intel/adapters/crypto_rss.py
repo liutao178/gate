@@ -1,8 +1,8 @@
 """Crypto flash-news RSS -> the existing keyword classifier (`taxonomy.classify_headline`).
 
 The gap this fills: NewsIntel could only receive crypto headlines through the manual push endpoint or
-an HMAC webhook — no automatic入口. Classification rules (hack / depeg / SEC / quantum) already
-existed; they just had nothing to chew on.
+an HMAC webhook — no automatic entrance. Classification rules (hack / depeg / SEC / quantum) already
+existed; they just had nothing to feed them.
 
 Source choice: Cointelegraph's RSS is a plain 200 from this host (30 items, `guid` + `pubDate` +
 CDATA description). Official newsrooms behind Cloudflare/Akamai (The Block, BLS, CME) return 403 by

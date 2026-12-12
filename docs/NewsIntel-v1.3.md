@@ -175,9 +175,13 @@ macro releases: skipped / FAILED 429 (退避中)
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `crypto_rss_enabled` | `true` | 总开关（默认只入库） |
-| `crypto_poll_sec` | `180` | 轮询间隔 |
+| `crypto_poll_sec` | `180` | 轮询间隔，API 下限 60（`ge=60`） |
 | `crypto_rss_auto_window` | `false` | 打开后 A/B 命中自动开 COOLDOWN |
-| `crypto_rss_max_age_hours` | `6` | 超过这个年龄的条目丢弃 |
+| `crypto_rss_max_age_hours` | `6` | 超过这个年龄的条目丢弃，API 下限 0 |
+
+以上 4 个键加 `ff_calendar_enabled` 都必须在 `api/news_intel.py:SettingsIn` 里声明，否则
+`PUT /api/news/settings` 会返回 200 而**什么都不改**（Pydantic 丢掉未声明字段、`save_settings` 丢掉
+`DEFAULTS` 以外的键，两层都是静默的）。回归用例 `test_news_settings_api.py` 守着这条。
 
 ### 5.4 验证
 
@@ -188,9 +192,30 @@ cd backend
 ```
 
 覆盖：解析器带描述且去 HTML、单源失败隔离、首次只 bootstrap、新 hack/depeg 入库为 pending 且**无窗口**、
-`auto_window=true` 时确实开 COOLDOWN、重复 guid 与超龄条目被丢弃、普通行情稿不入库、健康行上报。
+`auto_window=true` 时确实开 COOLDOWN、重复 guid 与超龄条目被丢弃、普通行情稿不入库、健康行上报；
+以及 `test_news_settings_api.py`（9 例）的 PUT/GET 往返与 `crypto_poll_sec` 下限。
 
-### 5.5 明确不做的
+### 5.5 评审修复（2026-12-12）
+
+**① 5 个新开关在 API 里不存在（真 bug）**
+
+`SettingsIn` 没有这 5 个字段 → PUT 静默丢弃；而 `_mask_settings` 是 `dict(cfg)`，GET 照样把它们
+原样吐出来。于是状态变成“读得到、提交返回成功、值永远不变”——其中 `crypto_rss_auto_window`
+恰好是个危险开关，看起来能开能关，实际挪不动。已补上 5 个字段（`crypto_poll_sec ge=60`、
+`crypto_rss_max_age_hours ge=0`），并新增 `tests/unit/test_news_settings_api.py`（9 例）覆盖
+schema → `save_settings` → `load_settings` → mask 全链路；已反向验证：删掉字段时 3 条用例直接失败。
+
+**② FF 陈旧阈值与自己的刷新间隔不匹配**
+
+原来用 `stale_after_hours`(6h) 判一个 `REFRESH_SEC=4h` 的源，余量只有 2 小时；一旦有人为了新闻
+新鲜度把该全局参数调到 3h，FF 会永久 STALE 并反复发 P1，而它其实工作正常。改为
+`ff_horizon_h = max(stale_after_hours, 2 × REFRESH_SEC/3600)`（默认 8h），并补用例：
+`stale_after_hours=3` + 4.5h 未拉取 → 仍然 OK。
+
+**③ 其它**：`crypto_rss.py` docstring 混了中文（已改回纯英文）；“本周过滤后 0 条”仍按失败处理
+（有每周失业金申请兜底，极罕见；健康卡变红正是想要的信号，不改）。
+
+### 5.6 明确不做的
 
 - The Block RSS / BLS `.ics`：403（按出口 IP），见 §2；
 - CryptoPanic：免费档已停，不引入付费依赖；

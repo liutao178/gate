@@ -595,13 +595,17 @@ class NewsIntelRuntime:
             )
             if ff is not None and ff.last_ok_at is not None:
                 ff_age_h = (now - ff.last_ok_at).total_seconds() / 3600.0
-                if ff_age_h > stale_h and trust == "OK":
+                # `stale_after_hours` is the generic news-freshness knob; this source only refreshes
+                # every REFRESH_SEC (4h), so judging it by 6h leaves 2h of margin and lowering the
+                # knob to 3h would pin it in STALE forever while it is working fine.
+                ff_horizon_h = max(stale_h, 2 * economic_calendar.REFRESH_SEC / 3600.0)
+                if ff_age_h > ff_horizon_h and trust == "OK":
                     trust = "STALE"
                     await notifier.emit(
                         event_key="trust.degraded",
                         level="P1",
                         title="NewsIntel 宏观日历源已停更",
-                        message=f"forex_factory 已 {ff_age_h:.1f}h 未成功拉取",
+                        message=f"forex_factory 已 {ff_age_h:.1f}h 未成功拉取（阈值 {ff_horizon_h:.0f}h）",
                         dedupe_key="ni-trust-ff-stale",
                     )
         bus.news_intel["data_trust"] = trust
