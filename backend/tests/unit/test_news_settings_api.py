@@ -11,12 +11,17 @@ is the layer the adapter tests could not see.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.api.news_intel import SettingsIn, get_news_settings, put_news_settings
+from app.core.news_intel import runtime as runtime_mod
 from app.core.news_intel.defaults import DEFAULTS
 from app.models import Base
 
@@ -61,6 +66,10 @@ READ_ONLY_BY_DESIGN = {
     "tick_sec",
     "atr_period",
     "atr_timeframe",
+    # Declared in DEFAULTS but read by nothing in app/ (System-Feature-List §15.7 marks them as not
+    # implemented). Exposing them would "certify" a knob that changes nothing.
+    "slippage_guard_before_sec",
+    "slippage_guard_after_sec",
 }
 
 
@@ -126,13 +135,40 @@ async def test_operational_knobs_are_settable(session):
         block_entries_min_severity="B",
         stale_after_hours=2.5,
         etf_outflow_alert_usd=123456.0,
-        slippage_guard_before_sec=10,
-        slippage_guard_after_sec=20,
     )
 
     after = await _get(session)
     assert after["block_entries_min_severity"] == "B"
     assert after["stale_after_hours"] == 2.5
     assert after["etf_outflow_alert_usd"] == 123456.0
-    assert after["slippage_guard_before_sec"] == 10
-    assert after["slippage_guard_after_sec"] == 20
+
+
+async def test_an_etf_alert_threshold_of_zero_survives_and_is_honoured(session, monkeypatch):
+    """0 means "alert on any outflow"; a falsy fallback used to turn it into 500M."""
+
+    async def fake_flow() -> dict:
+        return {
+            "metric_key": "btc_etf_net_flow",
+            "value_json": {"net_flow": -1000.0},
+            "as_of": datetime(2026, 12, 11),  # same type the real adapter returns
+            "source": "farside",
+        }
+
+    monkeypatch.setattr(runtime_mod, "etf_flow", SimpleNamespace(fetch_btc_etf_flow=fake_flow))
+    emitted: list[dict] = []
+
+    async def fake_emit(**kw: Any) -> None:
+        emitted.append(kw)
+
+    monkeypatch.setattr(runtime_mod.notifier, "emit", fake_emit)
+    rt = runtime_mod.NewsIntelRuntime()
+    now = datetime(2026, 12, 12, 12, 0)
+
+    await rt._maybe_confirm(session, {"confirm_poll_min": 15, "etf_outflow_alert_usd": 0.0}, now)
+    assert [e["event_key"] for e in emitted] == ["etf.flow_alert"], emitted
+
+    # And with the default threshold the same 1k outflow stays quiet.
+    emitted.clear()
+    rt = runtime_mod.NewsIntelRuntime()
+    await rt._maybe_confirm(session, {"confirm_poll_min": 15}, now + timedelta(minutes=20))
+    assert emitted == []

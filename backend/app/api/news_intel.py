@@ -98,9 +98,8 @@ class SettingsIn(BaseModel):
     # every DEFAULTS key must be settable here or explicitly whitelisted as read-only).
     block_entries_min_severity: Optional[str] = Field(default=None, pattern="^(A|B|C)$")
     stale_after_hours: Optional[float] = Field(default=None, gt=0)
+    # 0 is meaningful here: "alert on any outflow".
     etf_outflow_alert_usd: Optional[float] = Field(default=None, ge=0)
-    slippage_guard_before_sec: Optional[int] = Field(default=None, ge=0)
-    slippage_guard_after_sec: Optional[int] = Field(default=None, ge=0)
 
 
 class NewsIngestIn(BaseModel):

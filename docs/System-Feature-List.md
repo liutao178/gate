@@ -529,7 +529,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 | 来源 | 说明 |
 | --- | --- |
-| 内置模板 | ⚠️ FOMC / NFP / CPI 三条近似占位，标 `reference_only`，需 CSV 校准（G-09） |
+| 内置模板 | ✅ FOMC 走官方日历、CPI/NFP 等走 ForexFactory 周历（v1.3）；`templates.py` 的 3 条近似占位降级为兜底（`reference_only`，不建窗） |
 | CSV 导入 | ✅ `POST /api/news/calendar/import`；必填 `timezone`(IANA)；缺列/非法时区/缺标题或时间 → **整批拒绝**并返回行号原因；统一转 UTC；按 (source, external_id) upsert |
 | 手动创建 | ✅ `POST /api/news/events`（A/B/C、scope、symbols、分类）；⚠️ 时区固定 `UTC`（G-20） |
 | 查询 | ✅ `GET /api/news/calendar?days=&severity=`（默认 14 天，最多 60）；`week-summary` 未来 7 天 A/B |
@@ -587,6 +587,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 `enabled, enforce_risk, fail_closed, position_action, reduce_ratio, cancel_open_orders, pre_alerts_min, a_window_before/after_min, b_max_leverage, cooldown_min_a/b, vol_release_enabled/multiple, window_extend_min, window_max_extensions, merge_gap_min, webhook_secret/max_bytes/rate_per_min, manual_rate_per_min, reduce_retry_max, foreign_order_policy, cooldown_b_cancel, cooldown_suppress_hits, window_archive_hour`。`enforce_risk=false`（仅告警）前端须输入 `CONFIRM NO-GUARD`。
 
 > 💤 `slippage_guard_before/after_sec` 未参与计算；A 窗 `slippage_guard` 标志因开仓恒为限价且 A 窗禁开而无增量作用。
+> 因此这两个键**不开放写**（`SettingsIn` 不收、测试里列在 `READ_ONLY_BY_DESIGN`），避免把一个没有读取方的参数暴露成“可调”。
 
 ---
 
@@ -681,7 +682,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | **流水审计** `/logs` | 五 Tab：委托与成交、**仓位记录**（含开仓/平仓价、已实现盈亏、平仓原因、执行模式，`UNKNOWN_LEGACY` 表示历史行无原因）、AI 研判与风控审计（含决策快照）、对账记录、告警；各取最近 50 条 |
 | **系统设置** `/settings` | 八张卡：① 交易模式与行情源（CONFIRM LIVE）② 全局硬风控红线 ③ **强平距离防护** ④ AI 调用预算 ⑤ Gate 写入限流与优先级 ⑥ AI 供应商与 Gate 连接（含测试按钮）⑦ 告警配置 ⑧ 条件单 auto_size Testnet 核对 |
 
-前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 少数进阶阈值（`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd` / `slippage_guard_*`，仅 API）、审计分页/筛选/导出（G-17）。
+前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 少数进阶阈值（`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd`，仅 API）、审计分页/筛选/导出（G-17）。
 
 **代码 → 中文展示**：表格里的状态类字段统一走 `src/utils/labels.ts`（`final_action`、`signal_direction`、`status`、`side`、`close_reason`、`exec_channel`、`time_in_force`、`trigger`、`event_key`、`position_mode`、`pos_margin_mode`、策略类型/回测来源、新闻等级/影响范围），中文为主文、原代码放在 `title` 悬浮提示里；**未收录的代码原样返回**（新增枚举先让它出现，再决定怎么翻译）。执行模式故意保留英文（如“模拟（DRY_RUN）”），避免模拟/实盘看混。事件流也用同一套映射，不再维护第二份表。
 
@@ -793,7 +794,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 | 编号 | 缺口 | 影响 |
 | --- | --- | --- |
-| G-09 | 无真实外部日历/新闻源；日历只有 3 条近似模板 + 手工/CSV；快讯靠人工/Webhook；`data_trust` 基本恒 OK | 事件窗需人工维护 |
+| G-09 | ✅ 已补真实源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停）与非官方镜像之外的兜底；`data_trust` 现在会因宏观源长期停更降到 STALE | 事件窗覆盖美股宏观 + 主流 crypto 快讯 |
 | G-10 | 复核队列无闭环（误报不屏蔽） | 误报词反复触发 |
 | G-11 | K 线无历史回填 | 重启后需数小时预热（15m 约 10 小时） |
 | G-12 | REST 降级不取真实价 | WS 断线后行情冻结、禁开仓 |

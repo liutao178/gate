@@ -525,7 +525,10 @@ class NewsIntelRuntime:
                 # ETF outflow alert (only if numeric)
                 if name == "farside":
                     flow = payload.get("value_json", {}).get("net_flow")
-                    thr = float(cfg.get("etf_outflow_alert_usd") or 5e8)
+                    # Explicit None check: 0 is a legitimate setting ("alert on any outflow") and an
+                    # `or 5e8` would silently turn it into half a billion (review round 3).
+                    _thr = cfg.get("etf_outflow_alert_usd")
+                    thr = 5e8 if _thr is None else float(_thr)
                     if flow is not None and flow < 0 and abs(flow) >= thr:
                         await notifier.emit(
                             event_key="etf.flow_alert",

@@ -240,8 +240,18 @@ missing = set(DEFAULTS) - set(SettingsIn.model_fields) - READ_ONLY_BY_DESIGN
 
 消息情报设置抽屉新增五个控件（宏观发布日历 / crypto 快讯 / 轮询间隔 / 最大时效 / 快讯命中自动进窗），
 `crypto_rss_auto_window` 打开时要求输入 `CONFIRM AUTO-WINDOW`（与 `enforce_risk` 同款二次确认）。
-`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd` / `slippage_guard_*`
-仍是 API-only（进阶阈值，记在 G-17）。
+`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd` 仍是 API-only（进阶阈值，记在 G-17）。
+
+### 5.7 第三轮评审收尾
+
+- **`etf_outflow_alert_usd` 也在用 falsy 兜默认值**：`or 5e8` 会把“存了 0”（= 任何流出都告警）
+  静默变成 5 亿。已改成显式判 None；并补一条行为用例：阈值 0 + 1,000 USDT 流出 → 必须发
+  `etf.flow_alert`，而默认阈值下同一笔必须静默。已反向验证（换回 `or` 时该用例失败）。
+- **`slippage_guard_before/after_sec` 是死参数**（`app/` 里零处读取，§15.7 标 💤），上一轮把它们
+  “认证”成可写等于给一个没读取方的旋钮盖章。已从 `SettingsIn` 撤回，并在测试的 `READ_ONLY_BY_DESIGN`
+  里注明“not implemented yet”。
+- `System-Feature-List.md`：G-09 从“无真实源”改为“FOMC 官方 + FF 周历 + Cointelegraph RSS，
+  仍无付费级快讯推送”；内置模板一行降级为“兜底”；G-17 与 §15.7 同步。
 
 ### 5.6 明确不做的
 
