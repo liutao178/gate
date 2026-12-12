@@ -1,14 +1,19 @@
 # Direct dependencies only: floors, not pins. Humans edit this file; CI installs the lock.
 #
 # requirements.lock is generated from THIS file, resolved against the versions `gold-backend/.venv`
-# actually runs (Python 3.13). Regenerate (uv >= 0.5):
+# actually runs (Python 3.13). Regenerate. Needs `uv` on PATH (`pip install uv` if it is missing);
+# both passes are required - step 1 seeds the pins from this venv, step 2 re-emits the same pins
+# without baking the machine-specific `-c` path into the file header:
+#
 #   cd gold-backend
 #   .\.venv\Scripts\python -m pip freeze > $env:TEMP\freeze.txt
 #   uv pip compile requirements.txt --universal --python-version 3.13 -c $env:TEMP\freeze.txt -o requirements.lock
 #   uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock
 #
 # `ruff` is deliberately NOT here: it is CI-only tooling and floats, so a new ruff rule costs a
-# `ruff check --fix` instead of a requirements edit.
+# `ruff check --fix` instead of a requirements edit. To lint locally use the Gate venv's copy -
+# ruff picks up gold-backend/ruff.toml from the linted file's own directory either way:
+#   cd gold-backend && ..\backend\.venv\Scripts\python -m ruff check app
 #
 # tests/unit/test_requirements_lock.py (Gate suite) fails if this file and its lock drift apart.
 

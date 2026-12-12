@@ -5,15 +5,22 @@
 # file installs on the ubuntu CI runner. That is the whole point: CI green now means "the box can
 # run this", and `pip install` on any given day can no longer pull a different minor version.
 #
-# Regenerate (uv >= 0.5):
-#   cd backend
-#   .\.venv\Scripts\python -m pip freeze > $env:TEMP\freeze.txt
-#   uv pip compile requirements.txt --universal --python-version 3.13 -c $env:TEMP\freeze.txt -o requirements.lock
-#   uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock
+# Regenerate. Needs `uv` on PATH (`pip install uv` if `uv --version` fails).
+# The two passes are sequential and both are required:
 #
-# The second pass only rewrites the header/annotations so the machine-specific -c path does not
-# leak into the committed file; it must not change a single pin. Editing requirements.lock by hand
-# is pointless — tests/unit/test_requirements_lock.py fails if the two files drift.
+#   cd backend
+#   .\.venv\Scripts\python -m pip freeze > $env:TEMP\freeze.txt   # step 1: what this box actually runs
+#   uv pip compile requirements.txt --universal --python-version 3.13 -c $env:TEMP\freeze.txt -o requirements.lock
+#   uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock   # step 2
+#
+# Step 1 seeds the resolution with the installed versions, so the lock describes the trading box
+# instead of "newest thing matching the floors today". Step 2 immediately re-emits the same pins
+# without the machine-specific -c path, which would otherwise be baked into the header and into
+# every annotation. Step 2 must not change a pin; if it does, step 1 did not do its job.
+#
+# Editing requirements.lock by hand is pointless — tests/unit/test_requirements_lock.py fails if
+# the two files drift (a floor raised past the lock, a dependency missing from it, or a range
+# hand-written into it).
 
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
@@ -33,3 +40,6 @@ tzdata>=2024.1
 pytest>=8.0
 pytest-asyncio>=0.23
 ruff>=0.6
+# Imported by tests/unit/test_requirements_lock.py to parse these two files. It was arriving as a
+# transitive dependency of pytest; a test must not depend on someone else's dependency graph.
+packaging>=24
