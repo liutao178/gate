@@ -569,7 +569,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - ✅ lease（TTL 120s，心跳 30s）；启动先写 lease 再 Ready；过期 → 保持最后约束 + P0，不静默放行。
 - ✅ 启动恢复：重放进窗处置；恢复失败 → 强制 `IN_WINDOW + scope=ALL` 禁开（`NEWS_RECOVERY_FAIL_CLOSED`），直到人工 release；`enforce_risk=false` 也不豁免该锁。
 - ✅ Runtime watchdog：任务退出/60s 无 tick → 后台重启；10 分钟未恢复 → P0。
-- ✅ `data_trust`：`OK / STALE(<6h,P1) / UNAVAILABLE(≥6h,P0)`；`fail_closed=true` 且 UNAVAILABLE 且无窗口 → 禁开。⚠️ 无真实外部日历源，基本恒 OK（G-09）。
+- ✅ `data_trust`：`OK / STALE(<6h,P1) / UNAVAILABLE(≥6h,P0)`；`fail_closed=true` 且 UNAVAILABLE 且无窗口 → 禁开。真实日历源：FOMC（federalreserve.gov，`fomc_calendar`）+ 宏观发布（ForexFactory 周历，`economic_calendar`，v1.3）；宏观源连续 `stale_after_hours` 未成功拉取会把 trust 夹到 STALE（`ni-trust-ff-stale`）。
 
 ### 15.6 安全与确认数据
 
@@ -577,6 +577,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - ✅ Webhook：HMAC-SHA256（`timestamp.nonce.body`）、±300s、nonce 10 分钟防重放、body ≤64KB、60 次/分限流、常量时间比较、密钥可轮换；⚠️ 未配置密钥时允许无签名推送。
 - ✅ ETF 净流入（Farside 尽力而为解析，EOD，仅告警，不参与决策）。每 15 分钟轮询，源连续失败 3 次 `UNAVAILABLE`。
 - ✅ 外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。
+- ✅ 宏观发布日历：ForexFactory 周历 JSON（`adapters/economic_calendar.py`），只取 USD + High/Medium + 发布家族白名单，见 `docs/NewsIntel-v1.3.md`。
 - ✅ FedWatch 探针已移除：CME 的 Akamai 边缘按**出口 IP** 封禁爬虫（响应体写明 "This IP address is blocked due to suspected web scraping activity"，换 UA 同样 403），且该探针每 15 分钟请求一次却从不产出概率，等于自己把 IP 送上名单。要 FedWatch 数据请走 CME DataMine / 付费 API 或人工录入。
 
 ### 15.7 NewsIntel 设置（`PUT /api/news/settings`）

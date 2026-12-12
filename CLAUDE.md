@@ -235,6 +235,12 @@ Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
 > 该探针每 15 分钟打一次、且从不产出概率（只上报 `reachable`），等于自己把 IP 送上名单。已移除该适配器
 > 与抓取调用；要 FedWatch 数据请走 CME DataMine / 付费 API，或人工录入，不要伪装 UA 绕过。
 
+**同类 403（2026-12-12 实测，不要再试）**：BLS 官方 `bls.ics`（Akamai "robots/bots"）、The Block RSS
+（Cloudflare 按 IP）。官方统计局与大媒体都在按出口 IP 封爬虫，加 UA / 换 header 只会让 IP 更快进黑名单。
+
+**非官方镜像要节流**：ForexFactory 周历（`adapters/economic_calendar.py`）开发期连拉 3 次就吃到
+HTTP 429。这类源必须"成功后再等 `REFRESH_SEC` 才允许下一次 + 失败指数退避"，否则你会把自己的 IP 打封。
+
 ## 7. 不要动的部分
 
 `main.py` 的启动状态机（`BOOTING → CLOCK_SKEW → MARKET_DATA_WARM → RECONCILE_REQUIRED → READY`）、`RiskGuard` 的拦截顺序、`order_intents` 先落库再发单、无保护窗口超时平仓、`stop_monitor` 的双通道止损——这些是资金安全的骨架，不是普通业务逻辑。

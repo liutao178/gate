@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
-from app.core.news_intel.adapters import etf_flow, fed_rss, fomc_calendar
+from app.core.news_intel.adapters import economic_calendar, etf_flow, fed_rss, fomc_calendar
 from app.core.news_intel.calendar_sync import seed_templates
 from app.core.news_intel.cooldown import open_cooldown_from_news
 from app.core.news_intel.event_window import event_window_manager
@@ -291,6 +291,13 @@ class NewsIntelRuntime:
                             await fomc_calendar.sync_fomc_to_db(session, now=now)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning("fomc calendar sync failed: %s", exc)
+                    if bool(cfg.get("ff_calendar_enabled", True)):
+                        # USD macro releases (CPI/NFP/PCE/GDP/Retail Sales/Claims). One request for the
+                        # whole week; a failure must not take the calendar tick down with it.
+                        try:
+                            await economic_calendar.sync_ff_calendar_to_db(session, now=now)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("forex factory calendar sync failed: %s", exc)
                     self._calendar_ok_at = now
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("calendar sync failed: %s", exc)
@@ -474,6 +481,26 @@ class NewsIntelRuntime:
                     message=f"age_h={age_h:.2f}",
                     dedupe_key="ni-trust-unavail",
                 )
+
+        # The macro-release source is part of "can we still schedule windows": if it silently rots,
+        # CPI/NFP windows stop existing while the tick itself keeps running. It refreshes every 4h and
+        # the data is weekly, so a few failed refreshes lose nothing — it only clamps trust once it has
+        # been failing for longer than `stale_after_hours`, and never escalates to UNAVAILABLE.
+        if bool(cfg.get("ff_calendar_enabled", True)):
+            ff = await session.scalar(
+                select(NiSourceHealth).where(NiSourceHealth.source == "forex_factory")
+            )
+            if ff is not None and ff.last_ok_at is not None:
+                ff_age_h = (now - ff.last_ok_at).total_seconds() / 3600.0
+                if ff_age_h > stale_h and trust == "OK":
+                    trust = "STALE"
+                    await notifier.emit(
+                        event_key="trust.degraded",
+                        level="P1",
+                        title="NewsIntel 宏观日历源已停更",
+                        message=f"forex_factory 已 {ff_age_h:.1f}h 未成功拉取",
+                        dedupe_key="ni-trust-ff-stale",
+                    )
         bus.news_intel["data_trust"] = trust
 
 

@@ -33,6 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "stale_after_hours": 6,
     "calendar_poll_min": 60,
     "fed_fomc_enabled": True,
+    "ff_calendar_enabled": True,
     "fed_rss_enabled": True,
     "news_poll_sec": 300,
     "confirm_poll_min": 15,

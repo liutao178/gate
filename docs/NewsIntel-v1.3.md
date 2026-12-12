@@ -1,0 +1,155 @@
+# NewsIntel v1.3：宏观数据发布日历
+
+**日期：2026-12-12**
+**涉及：`backend/app/core/news_intel/adapters/economic_calendar.py`（新增）、`runtime.py`、`defaults.py`**
+**前置：`docs/NewsIntel-v1.2.md` 的窗口 / 约束 / 处置架构不变，本稿只补"数据从哪来"。**
+
+---
+
+## 1. 先纠正一个前提：FED 那条线已经是真源
+
+`runtime.py` 的日历 tick 里本来就在调 `fomc_calendar.sync_fomc_to_db()`（抓 federalreserve.gov 的
+FOMC 会议表），另有 `fed_rss` 拉 FOMC 声明 RSS。所以"日历全是假数据"的说法不对。
+
+真正缺的是两块：
+
+| 缺口 | 状态 |
+| --- | --- |
+| **宏观数据发布日历**（CPI / NFP / PCE / GDP / Retail Sales / Claims） | 本稿修复 |
+| **crypto 快讯**（现在只有手动推入 + Webhook） | 未做，见 §5 |
+
+修之前那三条 `templates.py` 记录是**近似模板**（"下个月第一个周五"），而且
+`reference_only=True` —— 也就是说它们**连窗口都不会生成**，只是日历里的一行参考。
+
+## 2. 源实测结论（本机，2026-12-12）
+
+| 源 | 结果 | 结论 |
+| --- | --- | --- |
+| ForexFactory 周历 JSON | 200，103 条/次，含 `impact` | 采用 |
+| BLS 官方 `bls.ics` | **403**（Akamai "robots/bots"） | 放弃，别再试 |
+| Cointelegraph RSS | 200，20 条/次 | 可用于快讯（§5） |
+| The Block RSS | **403**（Cloudflare 按 IP） | 放弃 |
+| 开发期连拉 3 次 FF | **429** | 必须节流 + 退避（已实现） |
+
+**规律**：官方统计局与大媒体按出口 IP 封爬虫，换 UA 没用（和已删除的 CME FedWatch 探针同因，
+`CLAUDE.md` §6 有记录）。所以本稿不再引入任何"抓官网"的路径。
+
+## 3. 实现（`adapters/economic_calendar.py`）
+
+### 3.1 过滤：比抓取更重要
+
+每条 A 窗口都禁开仓、每条 B 窗口都压杠杆到 3x。整周 103 条直接入库 = 一天几十个 COOLDOWN
+≈ 永久禁开仓。所以只保留：
+
+| 条件 | 值 |
+| --- | --- |
+| 国家 | `country == "USD"` |
+| 影响 | `High → A`、`Medium → B`（Low / Holiday 丢弃） |
+| 家族白名单 | CPI、PPI、PCE、NFP、GDP、Retail Sales、Unemployment Claims（加一行即可扩展） |
+| 剔除 | FOMC / Federal Funds Rate / Fed Chair / Fed Member 等（官方 adapter 已覆盖，否则重复建窗） |
+
+实测本周（2026-12-12 抓到的 payload）：
+
+```
+rows=103  usd=29  kept=1  fed=5  impact=19  family=1  dup=3
+  A  2026-12-10 13:30 UTC  ff:CPI:202612101330  Core CPI m/m
+```
+
+一条 CPI（`m/m`+`y/y`+`Core` 四个变体合并成一条），FOMC 那 5 条与 19 条 Low 全被挡掉。
+`stats` 会写进 `ni_source_health.detail`，所以"日历突然变空"是可查的，不是静默。
+
+### 3.2 `external_id`：`ff:<FAMILY>:<YYYYmmddHHMM>`（UTC）
+
+- 稳定：同一发布每周同一时间 → 同一个 id；
+- 天然合并 `m/m` / `y/y` 变体（同家族同分钟只留一条，优先更高 severity，其次 `m/m`）；
+- 事件改期 = 新 id，旧行自然过期（`sync_from_calendar` 只看未来 14 天）。
+
+不用自增或整行哈希（一改就重复建窗）。
+
+### 3.3 时间与字段
+
+`date` 带 `-05:00` 偏移，`parse_ff_date()` 统一转 **naive UTC**（与 `TimeSync.now()`、
+`compute_window_bounds()` 一致）。`reference_only=False`（否则不会建窗口），
+`category=MACRO_DATA`、`scope=ALL`、`timezone=UTC`，`forecast` / `previous` 原样保留供确认环节使用。
+
+### 3.4 节流与退避（本机被 429 教育出来的）
+
+- 成功拉取后 **4 小时内不再拉**（周历数据，一周只变一次）；
+- 失败按 **30m → 1h → 2h → 4h → 6h** 退避，期间 `sync_ff_calendar_to_db` 直接返回
+  `{"skipped": "backoff"}`，不发请求；
+- 失败只写 `NiSourceHealth`（`STALE`→3 次后 `UNAVAILABLE`）并 **不打断日历 tick**（`runtime` 里 try/except）。
+
+真实日志（开发期被我自己的探测打到 429）：
+
+```
+forex factory calendar sync failed (HTTPStatusError); next attempt in 1800s:
+  Client error '429 Too Many Requests' for url 'https://nfs.faireconomy.media/ff_calendar_thisweek.json'
+```
+
+### 3.5 信任度：只夹取，不升级
+
+FF 是**周级**数据 + 4 小时刷新，所以"几小时没拉到"没有任何信息损失，不能因此报 STALE。规则：
+
+- 通用 `data_trust`（`OK / STALE(<6h,P1) / UNAVAILABLE(≥6h,P0)`）保持原样；
+- 另外：`forex_factory` 连续超过 `stale_after_hours`(6h) 未成功 → 把 `OK` 夹到 `STALE`（P1
+  `ni-trust-ff-stale`），**永不**升到 `UNAVAILABLE`；
+- `ff_calendar_enabled=false` 时完全不参与。
+
+这样"CPI 窗口一整周静默消失"会在 6 小时后报警，而一次 429 不会。
+
+### 3.6 开关
+
+`ni_settings.ff_calendar_enabled`（默认 `true`，`defaults.py`），与 `fed_fomc_enabled` 同级。
+
+## 4. 验证
+
+```powershell
+cd backend
+.\.venv\Scripts\python -m pytest tests/unit/test_news_ff_calendar.py -q   # 9 passed
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 120 passed
+.\.venv\Scripts\python -m ruff check app tests scripts
+```
+
+`tests/unit/test_news_ff_calendar.py`（9 例）：
+
+- `parse_ff_date` 的偏移换算 / 无效值；
+- 过滤：只留 USD + High/Medium + 白名单；FOMC、演讲、Holiday、EUR、ISM 全被挡；
+- CPI 四个变体合并成 1 条（`dup=2`），`stats` 计数正确；
+- id 稳定且与顺序无关，跨月只换时间戳；
+- `Medium → B`；
+- `sync` 入库 + 幂等（第二次 `updated` 而非 `created`）+ 健康明细 `kept=3`；
+- 空 payload → 抛错并把源标成不健康（不假装成功）；
+- 429 → 退避生效（10/20/25 分钟都不再发请求，+31 分钟才重试）；
+- FF 停更 8h → `data_trust=STALE`；4h（正常刷新间隔）→ 不降级；关掉开关 → 不参与。
+
+**live 端到端**：本周 payload 已用真实数据跑通过 `parse_events`（见 §3.1 的计数）。最后一次
+`sync_ff_calendar_to_db` 因开发期连拉触发 429 未能入库——这正是 §3.4 要解决的问题，等退避
+（30 分钟起）结束后会自动补上。
+
+手动补一次（`--force` 会绕过 4h 窗口与退避，只在需要立即验证时用）：
+
+```powershell
+cd backend
+.\.venv\Scripts\python -m scripts.sync_news_calendar           # 尊重节流
+.\.venv\Scripts\python -m scripts.sync_news_calendar --force   # 立即重拉
+```
+
+实测输出（2026-12-12，429 未解除时）：
+
+```
+templates     : 2
+fomc          : ok created=0 updated=32 total=32     ← 官方源正常，幂等更新
+macro releases: skipped / FAILED 429 (退避中)
+```
+
+## 5. 未做：crypto 快讯
+
+缺口：现在只有手动推入 + Webhook，没有自动入口。方案（下一步）：
+
+1. `adapters/crypto_rss.py`：Cointelegraph（实测 200）为主，可再挂 CoinDesk / Decrypt；
+   每 2–5 分钟拉一次，`SeenItemIds` 去重（`fed_rss` 已有同款）；
+2. 文本 = `title + description`，直接喂**已有**的 `taxonomy.classify_headline()`（hack / 脱锚 /
+   SEC / quantum 那套规则），命中就 `POST /api/news/webhook/ingest` 或复用 `manual` 路径；
+3. A 级处置是"禁开仓 + 撤单"，几秒的新闻延迟不影响正确性，因此不需要付费快讯 API。
+
+不建议：CryptoPanic（免费开发者档已停）、The Block RSS（403）、任何"伪装 UA 抓官网"的路。
