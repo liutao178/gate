@@ -69,7 +69,7 @@ REST 真实报价只让止损与仪表盘变准，**不会**解除开仓禁令�
 ### 2.4 维持保证金率假设自检（`liq_guard.rate_assumption_low`）
 
 开仓侧的 `projected_room` 用的是静态配置 `liq_maintenance_rate_assumed`（默认 0.5%），而 Gate 按风险限额分档收费
-（§23.5：BTC 100 万 / ETH 20 万 USDT 起档，第 3 档 0.5%、第 7 档 1.0%）。账户一大，这个假设就变乐观，
+（`docs/Gate-v1.0.9-防爆仓专项.md` §23.5：BTC 100 万 / ETH 20 万 USDT 起档，第 3 档 0.5%、第 7 档 1.0%）。账户一大，这个假设就变乐观，
 杠杆下调/拒单会放行到离强平更近的位置。
 
 现在每轮 `liq_guard.evaluate` 用交易所的 `maintenance_margin` 反推实际 `r_eff = mm / (qty × mark)`：
