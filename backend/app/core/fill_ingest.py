@@ -11,12 +11,13 @@ fields are skipped, never guessed. Verify once on Testnet.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
 from sqlalchemy import select
 
+from app.core.clock import utcfromtimestamp, utcnow
 from app.core.gate_client import GateClient
 from app.core.position_closer import CLOSE_CHANNELS
 from app.database import SessionLocal
@@ -70,7 +71,7 @@ async def _find_order(session: Any, symbol: Optional[str], oid: Optional[str], t
         if o is not None:
             return o
     if text and str(text).startswith("t-") and symbol:
-        since = datetime.utcnow() - timedelta(days=2)
+        since = utcnow() - timedelta(days=2)
         cands = (
             await session.scalars(
                 select(TradeOrder).where(TradeOrder.symbol == symbol, TradeOrder.created_at >= since)
@@ -101,7 +102,7 @@ async def ingest_orders(rows: Any) -> int:
             fill_price = _dec(row.get("fill_price") or row.get("fill_px"))
             status_ex = str(row.get("status") or "").lower()
             finish_as = str(row.get("finish_as") or "").lower()
-            now = datetime.utcnow()
+            now = utcnow()
 
             if oid and not order.exchange_order_id:
                 order.exchange_order_id = str(oid)
@@ -165,9 +166,9 @@ async def ingest_user_trades(rows: Any) -> int:
             ms = row.get("create_time_ms") or row.get("create_time")
             try:
                 ts = float(ms)
-                filled_at = datetime.utcfromtimestamp(ts / 1000.0 if ts > 1e11 else ts)
+                filled_at = utcfromtimestamp(ts / 1000.0 if ts > 1e11 else ts)
             except (TypeError, ValueError):
-                filled_at = datetime.utcnow()
+                filled_at = utcnow()
             session.add(
                 TradeFill(
                     exchange_fill_id=fill_key,

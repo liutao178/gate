@@ -28,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 from app.core import fill_ingest
 from app.core import kill_switch as ks
 from app.core import reconciler as recon_mod
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.pnl import compute_pnl, trading_day_start_utc
 from app.core.position_closer import close_position_market, finalize_close
@@ -265,8 +266,8 @@ async def _global_consecutive_losses_pause() -> None:
     async with env() as (s, settings, _):
         for i in range(5):
             s.add(TradeOrder(client_order_id=f"t-l{i}", symbol="BTC_USDT", side="SELL", status="FILLED",
-                             realized_pnl=Decimal("-1"), finished_at=datetime.utcnow(),
-                             created_at=datetime.utcnow() - timedelta(hours=1, minutes=i)))
+                             realized_pnl=Decimal("-1"), finished_at=utcnow(),
+                             created_at=utcnow() - timedelta(hours=1, minutes=i)))
         await s.commit()
         res = await _evaluate(s, settings)
         assert not res.approved and res.reason == "COOLDOWN", res
@@ -309,7 +310,7 @@ async def _max_open_orders() -> None:
     async with env(max_open_orders=2) as (s, settings, _):
         for i in range(2):
             s.add(TradeOrder(client_order_id=f"t-o{i}", symbol="BTC_USDT", side="BUY", status="ACKNOWLEDGED",
-                             created_at=datetime.utcnow() - timedelta(hours=2)))
+                             created_at=utcnow() - timedelta(hours=2)))
         await s.commit()
         res = await _evaluate(s, settings)
         assert not res.approved and res.reason == "EXPOSURE_EXCEEDED" and res.details["max_open_orders"] == 2
@@ -782,7 +783,7 @@ async def _reconciler_adopts_late_filled_entry() -> None:
         st = _strategy()
         s.add(st)
         await s.flush()
-        old = datetime.utcnow() - timedelta(minutes=5)
+        old = utcnow() - timedelta(minutes=5)
         s.add(TradeOrder(
             client_order_id="t-gat-late1", strategy_id=st.id, symbol="BTC_USDT", side="BUY",
             exec_channel="GATE_API", quantity=Decimal("3"), price=Decimal("100"),
@@ -828,7 +829,7 @@ async def _reconciler_adopts_late_filled_entry() -> None:
 async def _reconciler_adoption_rearms_dead_stop() -> None:
     rearm: list[dict] = []
     async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
-        old = datetime.utcnow() - timedelta(minutes=5)
+        old = utcnow() - timedelta(minutes=5)
         s.add(TradeOrder(
             client_order_id="t-gat-late2", symbol="BTC_USDT", side="BUY", exec_channel="GATE_API",
             quantity=Decimal("3"), price=Decimal("100"), stop_loss=Decimal("95"), status="CANCELED",
@@ -1051,7 +1052,7 @@ async def _pnl_includes_entry_fee_and_funding() -> None:
         s.add(TradeOrder(client_order_id="t-gat-entry", symbol="BTC_USDT", side="BUY", status="FILLED",
                          quantity=Decimal("2"), filled_quantity=Decimal("2"), fee_amount=Decimal("0.3"),
                          exec_channel="GATE_API"))
-        pos = _long(entry_order_id="t-gat-entry", opened_at=datetime.utcnow() - timedelta(hours=1))
+        pos = _long(entry_order_id="t-gat-entry", opened_at=utcnow() - timedelta(hours=1))
         s.add(pos)
         await s.flush()
         with patch.object(gate_client, "get_funding_paid", funding), patch.object(
@@ -1062,7 +1063,7 @@ async def _pnl_includes_entry_fee_and_funding() -> None:
         assert pnl == Decimal("20") - Decimal("0.2") - Decimal("0.3") - Decimal("0.5"), pnl
 
         # partial close: entry fee prorated, funding not charged until the final close
-        pos2 = _long(entry_order_id="t-gat-entry", opened_at=datetime.utcnow())
+        pos2 = _long(entry_order_id="t-gat-entry", opened_at=utcnow())
         s.add(pos2)
         await s.flush()
         with patch.object(gate_client, "get_funding_paid", funding):
@@ -1284,7 +1285,7 @@ async def _unknown_intent_is_released_only_after_confirmation() -> None:
         return OrderIntent(
             client_order_id=cid, symbol="BTC_USDT", side="BUY", status="UNKNOWN", attempts=1,
             quantity=Decimal("5"),
-            created_at=datetime.utcnow() - timedelta(seconds=age_sec),
+            created_at=utcnow() - timedelta(seconds=age_sec),
         )
 
     async def no_finished(_s: Any, _symbol: str, **_kw: Any) -> list:

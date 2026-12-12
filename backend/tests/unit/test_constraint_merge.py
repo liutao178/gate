@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta
 
+from app.core.clock import utcnow
 from app.core.news_intel.constraint_merge import ConstraintSlice, merge_constraints
 
 
 def test_b_window_plus_a_cooldown_blocks_and_cancels():
-    now = datetime.utcnow()
+    now = utcnow()
     lease = now + timedelta(minutes=30)
     merged = merge_constraints(
         [

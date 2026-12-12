@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
 from typing import Any
 
 import httpx
+
+from app.core.clock import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ async def fetch_btc_etf_flow() -> dict[str, Any]:
         except ValueError:
             total = None
 
-    as_of = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    as_of = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     return {
         "metric_key": "btc_spot_etf_net_flow",
         "value_json": {

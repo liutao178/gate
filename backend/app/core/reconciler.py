@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.pnl import compute_pnl
@@ -176,7 +177,7 @@ class Reconciler:
                                 "stop_version": pos.stop_version,
                             }
                         )
-                    pos.last_reconciled_at = datetime.utcnow()
+                    pos.last_reconciled_at = utcnow()
                     if pos.status == "RECONCILIATION_REQUIRED":
                         pos.status = "OPEN"
 
@@ -259,7 +260,7 @@ class Reconciler:
 
         self.last_ok = ok
         self.last_summary = f"drift={drift}"
-        self.last_run_at = datetime.utcnow().timestamp()
+        self.last_run_at = utcnow().timestamp()
         bus.touch_reconcile()
         if not ok and trigger == "BOOT":
             bus.trading_ready = False
@@ -286,7 +287,7 @@ class Reconciler:
                 triggered = (reason, str(oid), px)
                 break
 
-        opened_ts = (pos.opened_at or datetime.utcnow()).replace(tzinfo=timezone.utc).timestamp() - 5
+        opened_ts = (pos.opened_at or utcnow()).replace(tzinfo=timezone.utc).timestamp() - 5
         want_side = "long" if pos.side == "LONG" else "short"
         match: Optional[dict[str, Any]] = None
         for row in await gate_client.get_position_close(settings, pos.symbol):
@@ -365,7 +366,7 @@ class Reconciler:
         fill / ack-only path / partial fill before timeout-cancel), create the Position from that order
         so SL/TP, PnL and risk accounting apply. Otherwise return None (genuine foreign position)."""
         order_side = "BUY" if side == "LONG" else "SELL"
-        now = datetime.utcnow()
+        now = utcnow()
         since = now - timedelta(hours=24)
         cands = (
             await session.scalars(
@@ -534,7 +535,7 @@ class Reconciler:
         probe = Position(symbol=symbol, side=side, contract_multiplier=Decimal("1"))
         mult = await resolve_multiplier(settings, probe)
         pnl = compute_pnl(side, entry, exit_px, qty, mult)
-        now = datetime.utcnow()
+        now = utcnow()
         session.add(
             TradeOrder(
                 client_order_id=cid,

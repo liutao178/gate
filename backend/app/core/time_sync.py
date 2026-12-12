@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 import httpx
 
+from app.core.clock import utcfromtimestamp
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,9 +48,9 @@ class TimeSync:
         ):
             elapsed_ms = (time.monotonic() - self._anchor_mono) * 1000.0
             server_ms = self._anchor_server_ms + elapsed_ms
-            return datetime.utcfromtimestamp(server_ms / 1000.0)
+            return utcfromtimestamp(server_ms / 1000.0)
         server_ms = time.time() * 1000 - self.offset_ms
-        return datetime.utcfromtimestamp(server_ms / 1000.0)
+        return utcfromtimestamp(server_ms / 1000.0)
 
     def skew_critical(self, threshold_ms: float = 30_000) -> bool:
         return abs(self.offset_ms) > threshold_ms and self.last_check_at > 0

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.news_intel.calendar_sync import import_csv, seed_templates, upsert_event
 from app.core.news_intel.cooldown import open_cooldown_from_news
 from app.core.news_intel.event_window import event_window_manager
@@ -636,7 +637,7 @@ async def webhook_ingest(request: Request, db: AsyncSession = Depends(get_db)):
         )
 
     if secret_s and nonce_hdr:
-        db.add(NiNonce(nonce=nonce_hdr[:128], seen_at=datetime.utcnow()))
+        db.add(NiNonce(nonce=nonce_hdr[:128], seen_at=utcnow()))
         await db.commit()
 
     try:

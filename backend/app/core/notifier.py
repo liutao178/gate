@@ -9,6 +9,7 @@ from typing import Any, Optional
 import httpx
 from sqlalchemy import select
 
+from app.core.clock import utcnow
 from app.database import SessionLocal, get_system_settings
 from app.models import Alert
 
@@ -187,7 +188,7 @@ class Notifier:
             level="P2",
             title="每日权益报告",
             message=msg,
-            dedupe_key=f"daily:{datetime.utcnow().date()}",
+            dedupe_key=f"daily:{utcnow().date()}",
         )
 
 

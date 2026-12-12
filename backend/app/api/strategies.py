@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -11,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.backtest.engine import run_backtest
+from app.core.clock import utcnow
 from app.core.shared_bus import bus
 from app.core.trading_orchestrator import trading_orchestrator
 from app.database import get_db, get_system_settings
@@ -91,7 +91,7 @@ async def update_strategy(
     for k, v in data.items():
         setattr(row, k, v)
     row.version = int(row.version or 1) + 1
-    row.updated_at = datetime.utcnow()
+    row.updated_at = utcnow()
     await db.commit()
     await db.refresh(row)
     return ApiResponse(request_id=_rid(), data=StrategyOut.model_validate(row).model_dump(mode="json"))

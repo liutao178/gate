@@ -6,11 +6,11 @@ positions keep their exchange-side SL/TP.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
 
+from app.core.clock import utcnow
 from app.core.gate_client import GateClient, gate_client
 from app.core.notifier import notifier
 from app.core.position_closer import CLOSE_CHANNELS
@@ -31,7 +31,7 @@ async def cancel_entry_orders(session: Any, settings: Any) -> dict[str, Any]:
         "failed_order_ids": [],
         "error": None,
     }
-    now = datetime.utcnow()
+    now = utcnow()
     local = (
         await session.scalars(
             select(TradeOrder).where(

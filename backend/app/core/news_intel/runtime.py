@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
+from app.core.clock import utcfromtimestamp, utcnow
 from app.core.news_intel.adapters import (
     crypto_rss,
     economic_calendar,
@@ -291,7 +292,7 @@ class NewsIntelRuntime:
 
             # calendar poll
             poll_min = float(cfg.get("calendar_poll_min") or 60)
-            if (now - (self._calendar_ok_at or datetime.utcfromtimestamp(0))).total_seconds() >= poll_min * 60:
+            if (now - (self._calendar_ok_at or utcfromtimestamp(0))).total_seconds() >= poll_min * 60:
                 try:
                     await seed_templates(session, now)
                     if bool(cfg.get("fed_fomc_enabled", True)):
@@ -551,7 +552,7 @@ class NewsIntelRuntime:
             session.add(row)
         if ok:
             row.state = "OK"
-            row.last_ok_at = datetime.utcnow()
+            row.last_ok_at = utcnow()
             row.consecutive_failures = 0
             row.detail = detail
         else:

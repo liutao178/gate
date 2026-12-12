@@ -28,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 from app.core import fill_ingest
 from app.core import reconciler as recon_mod
 from app.core import trading_orchestrator as orch
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.openai_agent import AgentResult
 from app.core.shared_bus import MarketEvent, bus
@@ -205,7 +206,7 @@ async def test_no_signal_records_audit_and_stops():
 async def test_ai_budget_exhausted_rejects_before_order():
     async with orch_env() as (session, settings, Session):
         st = await _add_strategy(session, enable_ai_filter=True)
-        settings.ai_budget_day = datetime.utcnow().strftime("%Y-%m-%d")
+        settings.ai_budget_day = utcnow().strftime("%Y-%m-%d")
         settings.ai_calls_used_today = settings.ai_daily_call_limit
         await session.commit()
         await orch.trading_orchestrator._handle_event(_signal_event(st.id))

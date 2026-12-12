@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.indicators import atr as atr_series
 from app.core.indicators import candles_to_df
@@ -206,7 +206,7 @@ async def reduce_open_positions(
                 status="SUBMITTING",
                 order_type="MARKET",
                 time_in_force="IOC",
-                submitted_at=datetime.utcnow(),
+                submitted_at=utcnow(),
             )
             session.add(order)
             await session.flush()
@@ -245,7 +245,7 @@ async def reduce_open_positions(
                 intent.status = "FILLED" if done >= cut else "PARTIAL"
                 order.status = "FILLED" if done >= cut else "PARTIALLY_FILLED"
                 order.filled_quantity = done
-                order.finished_at = datetime.utcnow()
+                order.finished_at = utcnow()
                 progress.filled_qty = Decimal(str(progress.filled_qty or 0)) + done
                 progress.retry_count = attempt
                 if partial:
@@ -467,7 +467,7 @@ async def tighten_stops(
             pos.stop_loss_price = new_sl
             pos.stop_version = new_ver
 
-            t_start = datetime.utcnow()
+            t_start = utcnow()
             place_ok = True
             old_cancelled = False
             prot: dict[str, Any] = {"ok": True, "id": None}
@@ -515,7 +515,7 @@ async def tighten_stops(
                 # Dry-Run: simulate local protection id
                 prot = {"ok": True, "id": f"dry-nt-{pos.id}-{new_ver}"}
 
-            elapsed_ms = (datetime.utcnow() - t_start).total_seconds() * 1000
+            elapsed_ms = (utcnow() - t_start).total_seconds() * 1000
             if not place_ok:
                 # ROLLBACK: restore old stop + re-arm old protection (best effort), P0
                 pos.stop_loss_price = cur

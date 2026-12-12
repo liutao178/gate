@@ -9,6 +9,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.news_intel.templates import built_in_templates
 from app.models import NiCalendarEvent, NiSourceHealth
 
@@ -198,7 +199,7 @@ async def _touch_health(session: AsyncSession, source: str, ok: bool, detail: st
         session.add(row)
     if ok:
         row.state = "OK"
-        row.last_ok_at = datetime.utcnow()
+        row.last_ok_at = utcnow()
         row.consecutive_failures = 0
         row.detail = detail
     else:

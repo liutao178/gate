@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -9,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.gate_import import fetch_gate_strategies, map_symbol
 from app.database import get_db, get_system_settings
 from app.models import Strategy
@@ -131,7 +131,7 @@ async def import_from_gate(body: ImportRequest, db: AsyncSession = Depends(get_d
             for k, v in payload.items():
                 setattr(existing, k, v)
             existing.version = int(existing.version or 1) + 1
-            existing.updated_at = datetime.utcnow()
+            existing.updated_at = utcnow()
             updated += 1
             results.append({"action": "updated", "id": existing.id, "source_strategy_id": sid})
         else:
@@ -161,7 +161,7 @@ async def update_strategy(
     for k, v in body.model_dump(exclude_unset=True).items():
         setattr(row, k, v)
     row.version = int(row.version or 1) + 1
-    row.updated_at = datetime.utcnow()
+    row.updated_at = utcnow()
     await db.commit()
     await db.refresh(row)
     return ApiResponse(request_id=_rid(), data=_out(row))
@@ -187,7 +187,7 @@ async def toggle_strategy(strategy_id: int, db: AsyncSession = Depends(get_db)) 
     if settings.kill_switch and row.status != "RUNNING":
         raise HTTPException(status_code=409, detail="kill switch active")
     row.status = "PAUSED" if row.status == "RUNNING" else "RUNNING"
-    row.updated_at = datetime.utcnow()
+    row.updated_at = utcnow()
     await db.commit()
     await db.refresh(row)
     return ApiResponse(request_id=_rid(), data=_out(row))

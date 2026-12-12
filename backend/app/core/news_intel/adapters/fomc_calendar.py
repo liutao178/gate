@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.news_intel.calendar_sync import _touch_health, upsert_event
 from app.models import NiCalendarEvent
 
@@ -205,7 +206,7 @@ async def fetch_calendar_html() -> str:
 
 async def sync_fomc_to_db(session: AsyncSession, *, now: datetime | None = None) -> dict[str, Any]:
     """Fetch + upsert FOMC meetings for current and next calendar year."""
-    now = now or datetime.utcnow()
+    now = now or utcnow()
     years = {now.year, now.year + 1}
     try:
         html = await fetch_calendar_html()

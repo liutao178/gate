@@ -3,13 +3,14 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.news_intel.risk_bridge import get_news_constraints
 from app.core.pnl import drawdown_pct, settings_day_start, update_equity_peak
 from app.core.shared_bus import bus
@@ -186,7 +187,7 @@ class RiskGuard:
             select(func.max(TradeOrder.created_at)).where(TradeOrder.symbol == symbol)
         )
         if last_order_ts is not None:
-            elapsed = (datetime.utcnow() - last_order_ts).total_seconds()
+            elapsed = (utcnow() - last_order_ts).total_seconds()
             if elapsed < settings.cooldown_seconds:
                 return RiskDecision(False, "COOLDOWN")
 
@@ -250,7 +251,7 @@ class RiskGuard:
             ).all()
             if len(recent) >= pause_n and all(Decimal(r.realized_pnl) < 0 for r in recent):
                 newest = recent[0].finished_at or recent[0].created_at
-                if newest and datetime.utcnow() - newest < timedelta(hours=pause_h):
+                if newest and utcnow() - newest < timedelta(hours=pause_h):
                     return RiskDecision(False, "COOLDOWN", details={"consecutive_losses": pause_n})
 
         # 8b) Global consecutive losses (all strategies)
@@ -267,7 +268,7 @@ class RiskGuard:
             ).all()
             if len(recent_all) >= global_n and all(Decimal(str(r.realized_pnl)) < 0 for r in recent_all):
                 newest_g = recent_all[0].finished_at or recent_all[0].created_at
-                if newest_g and datetime.utcnow() - newest_g < timedelta(hours=pause_h_g):
+                if newest_g and utcnow() - newest_g < timedelta(hours=pause_h_g):
                     return RiskDecision(
                         False, "COOLDOWN", details={"global_consecutive_losses": global_n}
                     )

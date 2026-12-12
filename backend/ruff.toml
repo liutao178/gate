@@ -21,6 +21,11 @@ select = [
     "F",   # pyflakes: unused imports/variables, redefinitions
     "I",   # import sorting
     "B",   # flake8-bugbear: likely bugs
+    # Deprecated datetime APIs only — not the whole flake8-datetimez family. The rest of DTZ
+    # insists on tz-aware datetimes, but this codebase stores naive UTC on purpose
+    # (app/core/clock.py), so DTZ001/DTZ005 would flag correct code.
+    "DTZ003",  # datetime.utcnow()
+    "DTZ004",  # datetime.utcfromtimestamp()
 ]
 
 ignore = [

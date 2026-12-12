@@ -6,6 +6,8 @@ from decimal import Decimal
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from app.core.clock import utcnow
+
 ZERO = Decimal("0")
 
 
@@ -28,7 +30,7 @@ def compute_pnl(
 
 def trading_day_start_utc(tz_name: Optional[str], now_utc: Optional[datetime] = None) -> datetime:
     """Start of the current *trading day* (in `tz_name`) expressed as naive UTC (DB convention)."""
-    now = now_utc or datetime.utcnow()
+    now = now_utc or utcnow()
     try:
         tz = ZoneInfo(tz_name or "UTC")
     except Exception:  # noqa: BLE001
@@ -39,7 +41,7 @@ def trading_day_start_utc(tz_name: Optional[str], now_utc: Optional[datetime] = 
 
 
 def trading_day_key(tz_name: Optional[str], now_utc: Optional[datetime] = None) -> str:
-    now = now_utc or datetime.utcnow()
+    now = now_utc or utcnow()
     try:
         tz = ZoneInfo(tz_name or "UTC")
     except Exception:  # noqa: BLE001

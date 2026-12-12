@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import timezone
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
 from sqlalchemy import select
 
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.pnl import compute_pnl, update_equity_peak
@@ -133,7 +134,7 @@ async def finalize_close(
             pnl = pnl - entry_fee + funding
 
     close_side = "SELL" if pos.side == "LONG" else "BUY"
-    now = datetime.utcnow()
+    now = utcnow()
     if order is not None:
         order.realized_pnl = Decimal(str(order.realized_pnl or 0)) + pnl
         if order.average_fill_price is None:
@@ -295,7 +296,7 @@ async def close_position_market(
         status="SUBMITTING",
         order_type="MARKET",
         time_in_force="IOC",
-        submitted_at=datetime.utcnow(),
+        submitted_at=utcnow(),
     )
     session.add(intent)
     session.add(order)
@@ -321,7 +322,7 @@ async def close_position_market(
                 settings, pos, exit_price, Decimal(str(exit_hint)) if exit_hint else _fallback_price(pos)
             )
         order.status = "FILLED"
-        order.finished_at = datetime.utcnow()
+        order.finished_at = utcnow()
         order.exchange_order_id = result.get("exchange_order_id")
         order.average_fill_price = exit_price
         order.filled_quantity = qty
@@ -365,7 +366,7 @@ async def reduce_position_market(
         client_order_id=cid, strategy_id=pos.strategy_id, symbol=pos.symbol, side=close_side,
         exec_channel=channel, quantity=cut, requested_quantity=cut,
         price=bus.latest_prices.get(pos.symbol), execution_mode=settings.execution_mode,
-        status="SUBMITTING", order_type="MARKET", time_in_force="IOC", submitted_at=datetime.utcnow(),
+        status="SUBMITTING", order_type="MARKET", time_in_force="IOC", submitted_at=utcnow(),
     )
     session.add(order)
     await session.flush()
@@ -388,7 +389,7 @@ async def reduce_position_market(
         fp = result.get("average_fill_price")
         px = Decimal(str(fp)) if fp else _fallback_price(pos)
         order.status = "FILLED" if filled == cut else "PARTIALLY_FILLED"
-        order.finished_at = datetime.utcnow()
+        order.finished_at = utcnow()
         order.exchange_order_id = result.get("exchange_order_id")
         order.average_fill_price = px
         order.filled_quantity = filled

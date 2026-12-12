@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.news_intel.constraint_merge import merge_constraints, slice_from_rules
 from app.core.news_intel.defaults import SEVERITY_RANK
@@ -814,7 +815,7 @@ class EventWindowManager:
                 has_intent=has_intent,
             )
             session.add(
-                NiOrderClass(order_id=o.client_order_id or str(o.id), class_name=cls, decided_at=datetime.utcnow())
+                NiOrderClass(order_id=o.client_order_id or str(o.id), class_name=cls, decided_at=utcnow())
             )
             if cls == "SYSTEM_PROTECT":
                 continue
@@ -843,7 +844,7 @@ class EventWindowManager:
             # SYSTEM_ENTRY (or FOREIGN with cancel policy)
             o.status = "CANCELLED"
             o.cancel_reason = "NEWS_WINDOW"
-            o.finished_at = datetime.utcnow()
+            o.finished_at = utcnow()
             cancels += 1
             if settings.execution_mode != "DRY_RUN" and o.exchange_order_id:
                 for attempt in range(3):

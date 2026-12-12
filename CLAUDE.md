@@ -107,6 +107,25 @@ dst.close(); src.close()
 
 `scripts/reset_trading_data.py` 和之前的备份脚本都用的 `backup()`。
 
+### 所有 `DateTime` 列存 naive UTC，只能用 `app/core/clock.py`
+
+库里每个时间列都是 **naive UTC**（SQLite 没有时区类型），代码之间也直接拿它们相比。这个约定定义在
+`app/core/clock.py` 的两个函数上：`utcnow()` / `utcfromtimestamp()`。
+
+- **不要用 `datetime.utcnow()` / `datetime.utcfromtimestamp()`**。3.12 起已弃用（名字看不出是 UTC），
+  `ruff` 已开启 `DTZ003` / `DTZ004` 卡住它们。
+- **不要改成 aware datetime**。写进去不报错，但 SQLAlchemy 会带偏移量存，之后与历史行比较全错。
+  `tests/unit/test_clock.py` 钉住了“naive + UTC”两条。
+- 真需要 aware 时间时，在边界处自己用 `datetime.now(timezone.utc)` 转换，不要污染存储层。
+- `gold-backend/app/core/clock.py` 是同一份副本（两个包都叫 `app`，无法互相 import）——改一边必须同步另一边。
+
+### 测试里警告即错误
+
+`pytest.ini` 的 `filterwarnings = error`。一行全局 `ignore::DeprecationWarning` 曾同时吞掉
+`utcnow`、SQLAlchemy / Pydantic 的弃用预告以及 pytest-asyncio 的语义变更警告，而升级前唯一能提前
+告警的通道就此失效。依赖自己发出的警告无法就地修复时，加一条带包名和原因的**窄** `ignore`，
+不要再加通配类别。
+
 ---
 
 ## 4. `bus` 是全局可变单例，测试靠 `reset()` 隔离

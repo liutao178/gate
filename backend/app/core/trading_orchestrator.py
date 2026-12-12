@@ -4,13 +4,13 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
 
 from sqlalchemy import select
 
 from app.core import liq_guard
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.openai_agent import openai_agent
@@ -221,7 +221,7 @@ class TradingOrchestrator:
                             )
                         )
                     ).all()
-                    now = datetime.utcnow()
+                    now = utcnow()
                     for order in pending:
                         if not order.submitted_at:
                             continue
@@ -236,7 +236,7 @@ class TradingOrchestrator:
                             )
                             if cancel_res.get("ok"):
                                 order.status = "CANCELED"
-                                order.finished_at = datetime.utcnow()
+                                order.finished_at = utcnow()
                             else:
                                 order.status = "UNKNOWN"
                                 order.last_error_code = cancel_res.get("error_code")
@@ -381,7 +381,7 @@ class TradingOrchestrator:
                 )
                 if cancel_res.get("ok"):
                     order.status = "CANCELED"
-                    order.finished_at = datetime.utcnow()
+                    order.finished_at = utcnow()
                 else:
                     order.status = "UNKNOWN"
                     order.last_error_code = cancel_res.get("error_code")
@@ -431,7 +431,7 @@ class TradingOrchestrator:
                 run = await session.scalar(select(StrategyRun).where(StrategyRun.run_id == event.run_id))
                 if run:
                     run.status = "RUNNING"
-                    run.started_at = datetime.utcnow()
+                    run.started_at = utcnow()
 
             candles = bus.get_klines(st.symbol, st.timeframe)
             from app.core.strategy_engine import evaluate_strategy
@@ -447,7 +447,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = stage
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 session.add(
                     AuditLog(
                         strategy_id=st.id,
@@ -514,7 +514,7 @@ class TradingOrchestrator:
                     if run:
                         run.status = "SUCCEEDED"
                         run.stage_summary_json = {**stage, "reverse_exit": closed_any}
-                        run.finished_at = datetime.utcnow()
+                        run.finished_at = utcnow()
                     await session.commit()
                     return  # do not flip into a new position on the same event
 
@@ -548,7 +548,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = {**stage, "risk": "TRADE_REJECTED_MOCK_MARKET"}
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return
 
@@ -578,7 +578,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = stage
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return
 
@@ -613,7 +613,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = stage
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return
 
@@ -641,7 +641,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = {**stage, "risk": "POSITION_MODE_UNSUPPORTED"}
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return
 
@@ -695,7 +695,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = stage
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return
 
@@ -723,8 +723,8 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = stage
-                    run.finished_at = datetime.utcnow()
-                st.last_run_at = datetime.utcnow()
+                    run.finished_at = utcnow()
+                st.last_run_at = utcnow()
                 await session.commit()
                 return
 
@@ -782,7 +782,7 @@ class TradingOrchestrator:
                 order_type="LIMIT",
                 time_in_force="GTC",
                 run_id=event.run_id,
-                submitted_at=datetime.utcnow(),
+                submitted_at=utcnow(),
             )
             session.add(order)
             await session.commit()
@@ -848,7 +848,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = {**stage, "ai": "BUDGET_EXHAUSTED"}
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                 await session.commit()
                 return False, ai_approved, ai_result
 
@@ -859,7 +859,7 @@ class TradingOrchestrator:
                 if run:
                     run.status = "SUCCEEDED"
                     run.stage_summary_json = {**stage, "ai": "THROTTLED"}
-                    run.finished_at = datetime.utcnow()
+                    run.finished_at = utcnow()
                     await session.commit()
                 return False, ai_approved, ai_result
             if self._ai_inflight >= settings.ai_max_concurrency:
@@ -993,7 +993,7 @@ class TradingOrchestrator:
         )
         if result.get("ok") and result.get("status") in {"FILLED", "ACKNOWLEDGED"}:
             order.exchange_order_id = result.get("exchange_order_id")
-            order.acknowledged_at = datetime.utcnow()
+            order.acknowledged_at = utcnow()
             # persist conditional-order ids so the Reconciler can adopt the position if the
             # entry fills later (G-05) without losing track of the exchange-side SL/TP.
             order.protection_json = {
@@ -1011,7 +1011,7 @@ class TradingOrchestrator:
                 order.status = "FILLED"
                 order.filled_quantity = Decimal(str(result.get("filled_quantity", risk.quantity)))
                 order.average_fill_price = Decimal(str(result.get("average_fill_price", entry)))
-                order.finished_at = datetime.utcnow()
+                order.finished_at = utcnow()
                 if intent:
                     intent.status = "FILLED"
                 fill = TradeFill(
@@ -1021,7 +1021,7 @@ class TradingOrchestrator:
                     price=order.average_fill_price or entry,
                     fee_amount=Decimal(str(result.get("fee_amount", "0"))),
                     fee_currency=result.get("fee_currency"),
-                    filled_at=datetime.utcnow(),
+                    filled_at=utcnow(),
                     raw_event_summary={"mode": settings.execution_mode},
                 )
                 session.add(fill)
@@ -1133,12 +1133,12 @@ class TradingOrchestrator:
                 run_id=event.run_id,
             )
         )
-        st.last_run_at = datetime.utcnow()
+        st.last_run_at = utcnow()
         st.total_trades += 1 if final_action == "ORDER_PLACED" else 0
         if run:
             run.status = "SUCCEEDED"
             run.stage_summary_json = stage
-            run.finished_at = datetime.utcnow()
+            run.finished_at = utcnow()
         await session.commit()
 
 
@@ -1177,7 +1177,7 @@ class TradingOrchestrator:
             await session.commit()
 
     def _ai_budget_ok(self, settings) -> bool:
-        day = datetime.utcnow().strftime("%Y-%m-%d")
+        day = utcnow().strftime("%Y-%m-%d")
         if settings.ai_budget_day != day:
             settings.ai_budget_day = day
             settings.ai_calls_used_today = 0

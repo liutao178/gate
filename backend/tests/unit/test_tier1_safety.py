@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.news_intel import position_actions as pa
 from app.core.news_intel.defaults import DEFAULTS
@@ -242,7 +243,7 @@ async def _watchdog_noop_when_stopped() -> None:
 # ------------------------------------------------------------------ 3. release re-entry guard
 async def _release_blocks_reentry_for_30s() -> None:
     async with db_session() as s:
-        now = datetime.utcnow()
+        now = utcnow()
         cfg = dict(DEFAULTS)
         settings = SystemSetting(execution_mode="DRY_RUN")
         s.add(settings)
