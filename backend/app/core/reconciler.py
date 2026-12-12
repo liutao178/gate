@@ -583,11 +583,17 @@ class Reconciler:
         if not unknown:
             return unknown
         history: dict[str, list[dict[str, Any]]] = {}
+        # A lookup that FAILED must not be cached as "there is no such order": the next intent of the
+        # same symbol would then be released without ever confirming anything.
+        unreachable: set[str] = set()
         still: list[OrderIntent] = []
         for intent in unknown:
             created = intent.created_at or datetime.now(timezone.utc).replace(tzinfo=None)
             age = (datetime.now(timezone.utc).replace(tzinfo=None) - created).total_seconds()
             if age < UNKNOWN_INTENT_RELEASE_SEC:
+                still.append(intent)
+                continue
+            if intent.symbol in unreachable:
                 still.append(intent)
                 continue
             if intent.symbol not in history:
@@ -597,7 +603,7 @@ class Reconciler:
                     )
                 except Exception as exc:  # noqa: BLE001 - no history means no decision
                     logger.warning("finished-order lookup failed for %s: %s", intent.symbol, exc)
-                    history[intent.symbol] = []
+                    unreachable.add(intent.symbol)
                     still.append(intent)
                     continue
             hit = next(

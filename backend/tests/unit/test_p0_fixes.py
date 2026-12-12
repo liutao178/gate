@@ -1351,6 +1351,27 @@ async def _unknown_intent_is_released_only_after_confirmation() -> None:
         assert [a["action"] for a in result["actions"]] == ["INTENT_RESOLVED_FROM_HISTORY"]
         assert [e for e in emitted if e["event_key"] == "INTENT_RESOLVED_FROM_HISTORY"]
 
+    # 5) History lookup FAILS -> every intent of that symbol keeps blocking (never "no history").
+    async def broken_lookup(_s: Any, _symbol: str, **_kw: Any) -> list:
+        raise RuntimeError("Gate HTTP 503")
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(_intent("t-gat-broken-A1", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
+        s.add(_intent("t-gat-broken-B2", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
+        await s.commit()
+        p1, p2 = patches(broken_lookup)
+        with capture_notifier(), p1, p2:
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"] is False and result["block_open"] is True, result
+        async with Session() as chk:
+            rows = (
+                await chk.scalars(
+                    select(OrderIntent).where(OrderIntent.client_order_id.like("t-gat-broken-%"))
+                )
+            ).all()
+            statuses = {r.client_order_id: r.status for r in rows}
+        assert statuses == {"t-gat-broken-A1": "UNKNOWN", "t-gat-broken-B2": "UNKNOWN"}, statuses
+
     # 4) Old, nothing on the exchange, but the exchange holds a position we do not -> keep blocking.
     async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
         s.add(_intent("t-gat-old-0004", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
