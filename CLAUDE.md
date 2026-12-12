@@ -299,6 +299,17 @@ cd backend
 
 ---
 
+## 9. 文档约定
+
+- **版本化的 PRD 冻结不改**：`docs/Gate-vX.Y.md`、`NewsIntel-vX.Y.md`、`Functional-Spec-vX.Y.md` 是当时的存档，
+  不回头改状态；"现在能做什么"一律以 `docs/System-Feature-List.md` 为准。
+- **活跃文档不写死测试数量**。这个数字每轮都烂（78 → 107 → 111 → 139），只留命令：
+  `python -m pytest tests/unit tests/chaos -q`。带日期的探针结果（如 `19/19`）可以留，它们不会腐烂。
+- **`xw.md` 不恢复**。它是早期口播稿，在 `123eae0` 删除；历史文档（Gate-v1.0.7/v1.0.8、NewsIntel-v1.0/v1.1）
+  里对它的引用**保持原样**，不要试图“好心”恢复或改写（内容仍可从 `git show 1085492:xw.md` 取回）。
+
+---
+
 ## 命令速查
 
 ```powershell
