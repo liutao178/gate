@@ -5,12 +5,13 @@
 **依据**：`backend/app`、`frontend/src`、`backend/tests`、`backend/scripts`、`backend/alembic` 源码核对，并整合 `Functional-Spec-v1.0.8.md`（逐模块行为细节）与 `Gate-v1.0.9-防爆仓专项.md`（强平防护设计与 Testnet 验证记录）。  
 **用途**：一份"系统现在能做什么"的完整清单，按功能域列出每项能力、入口、关键参数与状态。需要更细的算法/时序，请跳转到上述两份文档对应章节。
 
-> 核对口径：以核对当天的仓库代码为准，`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q` → **79 passed**。
+> 核对口径：以核对当天的仓库代码为准，`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q` → **139 passed**。
 > 编码约定（含"哪些地方改了不会报错但结果会错"）见根目录 `CLAUDE.md`。
 >
 > **本次核对相对 2026-12-07 稿的主要修正**：数据库迁移改为 Alembic（§3.3/§21/§23）；仪表盘由双重轮询改为 SSE 推送（§1/§18/§20）；新增 `GET /api/trading/positions`、`GET /api/stream`、`klines?with_markers`（§19）；mock 模式启动即生成 500 根种子 K 线（§4）；交易链路与新闻源/告警全部 `trust_env=False`（§13/§14/§15.6/§17）；流水页四 Tab → 五 Tab（§20）；测试 55 → 78，新增 ruff/eslint/CI（§23）；`SECRETS_MASTER_KEY` 已删除（§22.5）；新增缺口 G-26（策略代码两份副本）（§24）。
 >
 > **2026-12-10 追加**：仪表盘事件流改为中文时间线并合并重复事件、附研判结果（`overview.recent_decisions`，§18/§19/§20）；测试 78 → 79（§23）。
+> **2026-12-12 追加**：v1.0.10 行情可靠性（启动回填、降级真取价、自动处置默认开、UNKNOWN 意图释放）与 NewsIntel v1.3（FF 周历、Cointelegraph RSS、数据源开关进设置抽屉），**G-09 / G-11 / G-12 均已闭环**（§24.1）；测试 79 → 139。
 
 ### 状态图例
 
@@ -183,10 +184,10 @@ bind_host 校验 → 实例文件锁 → Gate 字段映射自检
 | 订阅币种 | ✅ | `allowed_symbols_json`（默认 BTC/ETH/SOL_USDT），最多 8 个 |
 | K 线周期 | ✅ | 本地聚合 `5m/15m/1h/4h`；内存 `deque(maxlen=500)` |
 | 行情过期保护 | ✅ | 超过 `max_market_data_age_ms` → `open_blocked_stale_market`，**只禁开仓**，止损/平仓不受影响 |
-| WS 断线降级 | ⚠️ | 静默 >30s → P1 `WS_DISCONNECT` + 降级 REST；但 `_tick_rest` 不真正取价，价格冻结很快被判过期（G-12） |
+| WS 断线降级 | ✅ | 静默 >30s（含“连上但零消息”）→ P1 `WS_DISCONNECT` + 降级 REST；`_tick_rest` 取交易所真实 `mark_price/last_price`、不喂 K 线、限速 1 req/s；REST 真价**不解禁开仓**（fail-closed），恢复时 P1 + 自动补拉（v1.0.10 §2.3） |
 | 信号触发 | ⚠️ | 周期边界后 2s 内评估，边界外 2% 概率抽样；去重键 `strategy:symbol:tf:最后K线ts:方向`，窗口 1s（G-14） |
 | 事件队列 | ✅ | 容量 1000；满时 `STOP/CLOSE/KILL` 可挤掉最旧普通事件 |
-| K 线历史回填 | ⚠️ | mock 模式有 500 根种子历史；**真实 WS 无回填**，重启后需重新累积 ≥40 根才评估（G-11） |
+| K 线历史回填 | ✅ | 启动从 `GET /futures/usdt/candlesticks` 回填 **300 根 × 5m/15m/1h/4h**（含 4h —— WS 不订阅它），失败退避重试；冷缓冲允许重建，就绪后不写历史；预热进度可见（顶栏 `预热 x/40`）（v1.0.10 §2.1） |
 
 ---
 
@@ -743,7 +744,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ## 23. 脚本与测试
 
-### 23.1 自动化测试（`backend/tests`，pytest，当前 **79 passed**）
+### 23.1 自动化测试（`backend/tests`，pytest，当前 **139 passed**）
 
 `tests/conftest.py` 有 autouse fixture，每个用例前后调 `bus.reset()`（全局单例隔离，避免用例顺序依赖）。
 
@@ -761,6 +762,10 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | `unit/test_snapshot_stream.py` | SSE 快照：不重复拉交易所（权益缓存）、`status_signature()` 在急停/对账/强平级别变化时确实变化、`overview.recent_decisions` 只取最近 20 条且倒序（事件流结果行的来源） |
 | `unit/test_alembic_migrations.py` | 空库升级到 head 与 `models.py` 零漂移；`run_migrations_sync()` 幂等；老库自动 stamp + 升级不丢数据；`downgrade base` 可往返 |
 | `unit/test_shared_bus_reset.py` | `bus.reset()` 逐字段回归（防状态泄漏） |
+| `unit/test_market_feed_history.py` | 回填（含 4h、冷缓冲重建、短历史不置 done）、降级取真价/不造 K 线/不喂 K 线、切换行情源清缓冲、`merge_klines` 边界 |
+| `unit/test_news_ff_calendar.py` | FF 周历过滤（USD+High/Medium+家族白名单、FOMC 剔除、`m/m`+`y/y` 合并）、id 稳定性、upsert 幂等、429 退避、信任度夹取 |
+| `unit/test_news_crypto_rss.py` | Cointelegraph 解析（带描述）、单源失败隔离、bootstrap 不重放、默认只入库不开窗、`auto_window` 才开 COOLDOWN、去重/时效 |
+| `unit/test_news_settings_api.py` | 设置契约（`DEFAULTS` 减 `SettingsIn` 减只读白名单 为空）、数据源开关往返、ETF 阈值 0 真正生效 |
 | `chaos/test_chaos_matrix.py`、`chaos/test_idempotency.py` | 混沌矩阵与幂等 |
 
 运行：`cd backend; .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q`。
@@ -776,12 +781,18 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | `testnet_mixed_margin_probe.py` | 全仓+逐仓混合账户强平价 |
 | `testnet_liq_probe.py` `testnet_cross_probe.py` `testnet_multi_cross_probe.py` `testnet_isolated_short_probe.py` `testnet_short_mixed_probe.py` `testnet_qmax_probe.py` `testnet_qmax_multi_probe.py` `testnet_close_other_probe.py` `testnet_partial_open_probe.py` `testnet_partial_close_probe.py` | 强平/全仓/逐仓/部分成交等专项探测 |
 | `smoke_followups.py` | 冒烟 |
+| `testnet_partial_fill_probe.py` | IOC 部分成交真实报文 → `parse_order_fill` / `reduce_position_market` / `close_position_market` 记账（实测 19/19） |
+| `testnet_notional_ceiling_probe.py` | 实测账户能堆多少名义价值、够不够跨风险限额档位 |
+| `testnet_cross_tier_qmax_probe.py` | 跨档 `Q_max`（T/L/R 三组；需余额达到该合约档位门槛） |
+| `sync_news_calendar.py` | 手动补拉日历（默认尊重 4h 节流，`--force` 立即重拉） |
+| `clear_unknown_intents.py` | 解 UNKNOWN 意图导致的全局禁开仓（默认只报告，`--yes` 跑一轮对账，`--force` 强制置 FAILED） |
 | `reset_trading_data.py` | 重置交易历史（默认干跑；`--yes` 才删，自动 `sqlite3.backup()` 到 `data/backups/`，`--keep-news` 保留 NewsIntel 抓取表）——保留 API Key / 执行模式 / 阈值 / 策略 / 日历 |
 
 ### 23.3 工具链与 CI（`.github/workflows/ci.yml`）
 
 - 后端：`ruff check app tests scripts`（`backend/ruff.toml`，`line-length=120`，规则集刻意收窄）+ `python -m pytest tests/unit tests/chaos -q`；CI 会先跑一次 `init_db()`（同时验证全新库安装路径）。
 - 前端：`npx tsc -b --noEmit` + `npx eslint src` + `npm run build`；本地脚本 `npm run lint / typecheck / build / format`。
+- 策略副本卡口：CI 里对 `backend/` 与 `gold-backend/` 的 `strategy_engine.py` / `indicators.py` 跑 `diff -u`，单边修改直接失败（G-26）。
 - 未接入：`ruff format` 与 prettier 不进 CI（不强制格式化），无 git hook，靠 CI 拦。
 
 ---
@@ -792,12 +803,17 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ### 24.1 仍未解决
 
+#### 已闭环（保留编号便于对照旧文档）
+
+| 编号 | 修法 | 验证 |
+| --- | --- | --- |
+| G-09 | ✅ 真实数据源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停） | `docs/NewsIntel-v1.3.md`，28 例测试 |
+| G-11 | ✅ K 线启动回填（v1.0.10 §2.1）：300 根 × 4 周期，失败退避重试 | `test_market_feed_history.py` |
+| G-12 | ✅ 降级取真实价（v1.0.10 §2.3）：`raw.last_price/mark_price`，不喂 K 线，仍禁开仓 | 同上 + `_tick_rest` 用例 |
+
 | 编号 | 缺口 | 影响 |
 | --- | --- | --- |
-| G-09 | ✅ 已补真实源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停）与非官方镜像之外的兜底；`data_trust` 现在会因宏观源长期停更降到 STALE | 事件窗覆盖美股宏观 + 主流 crypto 快讯 |
 | G-10 | 复核队列无闭环（误报不屏蔽） | 误报词反复触发 |
-| G-11 | K 线无历史回填 | 重启后需数小时预热（15m 约 10 小时） |
-| G-12 | REST 降级不取真实价 | WS 断线后行情冻结、禁开仓 |
 | G-13 | 现货只有信号，无下单通路 | spot 策略在 Testnet/Live 会走合约 |
 | G-14 | 信号不严格"每根 K 线一次" | 靠冷却/持仓数兜底 |
 | G-15 | `CANCELED`/`CANCELLED` 拼写并存 | 统计筛选可能漏 |
@@ -810,8 +826,8 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | G-23 | AI 费用固定单价估算 | 预算仅粗略限流 |
 | G-24 | 无外部指标持久化/可视化 | — |
 | G-25 | 无定时备份/无备份自动化（**Alembic 已接入**，手写 `_COLUMN_MIGRATIONS` 已删） | 只能手工跑备份；复制 `.db` 会丢 WAL 未合并写入，必须用 `sqlite3.backup()` |
-| G-26 | 策略数学代码有两份副本：`app/core/indicators.py` 与 `strategy_engine.py` 在 `backend/` 和 `gold-backend/` 逐字节相同 | 只改一边**不会报错**，只会让 Gate 与黄金用同一份 `params_json` 算出不同信号；改前用 `diff` 核对 |
-| G-27 | 内存状态重启即丢（K 线、释放守卫、takeover、AI 节流时间戳） | 需对账重建 |
+| G-26 | 策略数学代码有两份副本：`app/core/indicators.py` 与 `strategy_engine.py` 在 `backend/` 和 `gold-backend/` 逐字节相同 | 只改一边**不会报错**，只会让 Gate 与黄金用同一份 `params_json` 算出不同信号。**CI 已加 `diff -u` 卡口**（v1.0.10 §2.8），单边修改会直接红 |
+| G-27 | 内存状态重启即丢（K 线、释放守卫、takeover、AI 节流时间戳） | 需对账重建；K 线已由启动回填补齐（v1.0.10 §2.1），其余仍靠对账/重新进入 |
 
 ### 24.2 强平防护专项的未验证/待办
 
@@ -833,18 +849,18 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 | 能力域 | 完成度 | 备注 |
 | --- | --- | --- |
-| 行情与信号 | ✅（Mock/WS）⚠️（REST 降级、无历史回填） | |
+| 行情与信号 | ✅（Mock / WS / REST 降级 / 历史回填） | 降级与回填均已闭环（v1.0.10）；降级期间仍禁开仓 |
 | 策略（4 类） | ✅ | 网格为区间信号；自定义规则无编辑器 |
 | AI 研判与预算/熔断 | ✅ | |
 | 开仓前硬风控（23 项） | ✅ | 含强平预检、自动降杠杆 |
-| 强平距离监控与自动降仓 | ✅🧪 | 自动处理默认关；大额跨档未验证 |
+| 强平距离监控与自动降仓 | ✅🧪 | 自动处理默认**开**（v1.0.10）；大额跨档未验证 |
 | 下单与保护链路 | ✅🧪 | 仅限价开仓；仅单向持仓；仅合约 |
 | 本地止损/止盈 | ✅ | 双通道、保守价 |
 | 平仓与盈亏结算 | ✅🧪 | 手续费/资金费入账 |
 | 对账与私有 WS | ✅🧪 | 迟到成交接管、QTY_SYNC、交易所侧平仓识别 |
 | Kill Switch | ✅🧪 | 不平仓 |
 | 时间同步 | ✅ | |
-| NewsIntel | ✅（机制）⚠️（无真实数据源） | |
+| NewsIntel | ✅（机制 + 真实源） | FOMC 官方 + FF 周历 + Cointelegraph RSS；无付费级快讯推送 |
 | 回测 | ✅ | 不模拟强平 |
 | 告警/日报 | ✅ | Toast + Webhook |
 | 前端 | ✅（5 页） | 部分后端能力无界面 |
