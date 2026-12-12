@@ -203,6 +203,21 @@ _handle_event (403)       入口：STOP 分流 → 取信号 → 早退分支 �
 
 **两个后端的包名都叫 `app`。** `backend/app/` 和 `gold-backend/app/` 靠独立 venv + 各自设 `PYTHONPATH` 隔开。这意味着**永远不能在同一进程里 import 两边**——写跨市场集成测试会撞墙。
 
+**两个后端各自持有单实例锁。** `backend/app/main.py` 和 `gold-backend/app/main.py` 在 lifespan 里用 `msvcrt`/`fcntl` 锁住各自的 `instance.lock`（Gate 在 `%LOCALAPPDATA%\gate-ai-trader\`，黄金在 `gold-backend/data/`），拿不到就 `SystemExit(1)`。
+黄金接执行层后，双实例 = 两个 MT5 桥 = 重复下单，且两边互不可见，所以这条不能拆。锁文件里的 PID 是上次运行的残留，进程退出即释放。
+
+**`watchdog.ps1` 只能杀 `--port 8000`。** 心跳只由 Gate 写，两条通道的 uvicorn 命令行都是 `-m uvicorn app.main:app`，
+只匹配模块名会把黄金一起强杀，而脚本只重启 Gate——黄金就这么永久停摆且没人发现。改这段正则前先想清楚后果。
+
+**运行中的日志文件不能轮转，只能重启后归档。** `Start-Process -RedirectStandardOutput/-Error` 给子进程的是一个
+`FileShare.Read` 句柄：外部可以复制（`Copy-Item` 可以），但 `Clear-Content` / `Move-Item` 全部报 IOException。
+所以：`.run\logs\*` 的轮转只能发生在没人占用的时候（看门狗的空闲扫描或重启路径）；日志超 50 MB 又改不了名，
+就说明它被活进程持有，唯一能回收空间的动作是重启。因此 `watchdog.ps1` 的重启用 **必须带重定向**——
+否则后端输出全进一个隐藏控制台，重启之后日志一个字都没有（这就是 `Start-Gate` 存在的原因）。
+
+**启动脚本装 `requirements.lock`，不装 `requirements.txt`。** 后者只是 floor，每次启动都装一遍会让 venv 悄悄升版，
+把“CI 与本机同集合”的保证直接废掉。
+
 **MT5 的 API 全是同步阻塞的。** `MetaTrader5` 包（`initialize` / `copy_rates_from_pos` / `order_send`）没有任何 async 版本。在 `async def` 里直接调用会**卡死整个事件循环**，连带 Gate 通道的心跳、止损监控、对账全部停摆。必须：
 
 ```python
@@ -384,4 +399,4 @@ npm run build
 | 单例只隔离了 `bus` | `gate_client` / `notifier` / `time_sync` 等仍未重置，见第 4 节 |
 | 2 个前端 warning | `exhaustive-deps` / `react-refresh`，不阻塞 CI |
 
-已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）、手写列迁移 → Alembic（第 3 节）、误导的加密配置（第 5 节）、`_handle_event` 658 行 → 403 行 + 2 个阶段方法（第 6 节）、`gate_client` worker 无法重建、`unprot_task` 取消不等待（第 6 节）、全新库 WAL 启动失败、ruff / eslint / GitHub Actions CI。
+已修：盈亏公式重复实现（第 2 节）、测试顺序依赖（第 4 节）、手写列迁移 → Alembic（第 3 节）、误导的加密配置（第 5 节）、`_handle_event` 658 行 → 403 行 + 2 个阶段方法（第 6 节）、`gate_client` worker 无法重建、`unprot_task` 取消不等待（第 6 节）、全新库 WAL 启动失败、ruff / eslint / GitHub Actions CI、黄金侧零 CI 覆盖（现为 windows job）、解释器与依赖漂移（CI 3.11 → 3.13 + `requirements.lock`）、死依赖 `ccxt`（全仓零 import，却带进来 20 个包 / 97MB）、弃用 API 清理（74 处 `utcnow`/`utcfromtimestamp` → `app/core/clock.py`，测试从 832 条警告降到 0）、日志无轮转且看门狗重启后日志丢失。

@@ -70,13 +70,14 @@
 
 | 项 | 实况 |
 | --- | --- |
-| 后端 | Python 3.11+ / FastAPI / SQLAlchemy(async) / Alembic / SQLite(WAL) / httpx / gate-ws / openai SDK / pandas+numpy |
+| 后端 | Python 3.13 / FastAPI / SQLAlchemy(async) / Alembic / SQLite(WAL) / httpx / gate-ws / openai SDK / pandas+numpy；依赖锁定在 `requirements.lock`（CI 与本机同集合） |
 | 前端 | React + Vite + TypeScript + Ant Design + lightweight-charts |
 | 实时通道 | 仪表盘走 **SSE**（`GET /api/stream`，Gate 后端）；黄金后端无该端点，仍 5s 轮询 |
 | 进程模型 | 单进程多 asyncio 任务，无外部队列 |
 | 网络 | 仅绑定 `127.0.0.1:8000`（`bind_host` 非本机拒绝启动）；前端 `127.0.0.1:5173`；CORS 白名单仅这两个源 |
 | 单实例 | 文件锁 `%LOCALAPPDATA%\gate-ai-trader\instance.lock`，重复启动直接退出 |
 | 守护 | `watchdog.ps1`（计划任务每分钟）检查 `watchdog.heartbeat`，超 60s 未更新则重启 |
+| 日志 | `.run\logs\`（stdout/stderr 重定向，无应用内文件日志）；`watchdog.ps1` 按大小轮转：自身 2 MB、应用日志 50 MB，保留 3 份归档。运行中的日志文件受 Windows 共享锁保护，只能重启后归档 |
 | 启动脚本 | `start-all.ps1` / `stop-all.ps1`（一键，默认后台无窗口）；单独调试用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1` |
 
 ### 1.1 后台常驻任务
@@ -791,6 +792,9 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 ### 23.3 工具链与 CI（`.github/workflows/ci.yml`）
 
 - 后端：`ruff check app tests scripts`（`backend/ruff.toml`，`line-length=120`，规则集刻意收窄）+ `python -m pytest tests/unit tests/chaos -q`；CI 会先跑一次 `init_db()`（同时验证全新库安装路径）。
+- 解释器与依赖：CI、`backend/.venv`、`gold-backend/.venv` 全部 3.13（同机同版本）；CI 只装 `requirements.lock`（按本机已装版本、`--universal` 解出的完整 pin 集），`requirements.txt` 只留人工维护的 floor。两者的漂移由 `tests/unit/test_requirements_lock.py` 卡住。
+- 警告策略：`pytest.ini` 为 `filterwarnings = error`，新依赖的弃用警告会当场变红；仅 `fastapi` 0.165 的 `opentelemetry._logs` 一条带原因豁免。已知警告清零前是 832 条。
+- 黄金后端：单独一个 `windows-latest` job（唯一在 Windows 上跑的 job，因为 `MetaTrader5` 只有 win_amd64 wheel）——`ruff check app`（`gold-backend/ruff.toml`，规则集与后端对齐）+ `import app.main` 冒烟 + `init_db()` 建表冒烟。无测试套件。
 - 前端：`npx tsc -b --noEmit` + `npx eslint src` + `npm run build`；本地脚本 `npm run lint / typecheck / build / format`。
 - 策略副本卡口：CI 里对 `backend/` 与 `gold-backend/` 的 `strategy_engine.py` / `indicators.py` 跑 `diff -u`，单边修改直接失败（G-26）。
 - 未接入：`ruff format` 与 prettier 不进 CI（不强制格式化），无 git hook，靠 CI 拦。
