@@ -1,0 +1,34 @@
+# Ruff configuration for the gold backend.
+#
+# Mirrors backend/ruff.toml on purpose: the two backends are one product, and a rule that is
+# worth failing on for Gate is worth failing on here. Keep the `select` / `ignore` lists equal
+# when you touch either file — drift means a gold file can pass CI while the Gate twin fails.
+#
+# `target-version` follows the interpreter the gold channel actually runs on (3.13), not the
+# Gate backend's 3.11.
+#
+# Run:
+#   cd gold-backend
+#   .\.venv\Scripts\python -m ruff check app
+#   .\.venv\Scripts\python -m ruff check app --fix
+
+line-length = 120
+target-version = "py313"
+extend-exclude = [".venv", "data"]
+
+[lint]
+select = [
+    "E4",  # import style errors
+    "E7",  # statement-level errors
+    "E9",  # runtime errors (syntax, undefined names)
+    "F",   # pyflakes: unused imports/variables, redefinitions
+    "I",   # import sorting
+    "B",   # flake8-bugbear: likely bugs
+]
+
+ignore = [
+    # FastAPI's `db: AsyncSession = Depends(get_db)` is the documented pattern, not a bug.
+    "B008",
+    # Line length is not enforced yet, same as the Gate backend.
+    "E501",
+]

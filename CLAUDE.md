@@ -336,6 +336,10 @@ cd backend
 .\.venv\Scripts\python -m ruff check app tests scripts
 .\.venv\Scripts\python -m ruff check app tests scripts --fix
 
+# Lint（黄金，配置在 gold-backend/ruff.toml，CI 里是 windows-latest job）
+cd gold-backend
+.\.venv\Scripts\python -m ruff check app
+
 cd frontend
 npm run lint        # eslint src
 npm run typecheck   # tsc -b --noEmit
@@ -352,6 +356,8 @@ npm run build
 |---|---|
 | 无 format | 后端装了 ruff 但不强制 `ruff format`；前端装了 prettier 但未接入 CI |
 | 无 git hook | `.git/hooks` 只有 sample 模板；靠 CI 拦 |
+| 黄金侧无测试 | CI 只跑 lint + `import app.main` + 建表冒烟；`gold-backend` 没有测试套件（接执行层前应补） |
+| lock 无 hash | `requirements.lock` 只锁版本不锁哈希：能防“次版本悄悄变”，不防 PyPI 上的文件被替换 |
 | 策略代码重复 | 见第 1 节 |
 | 密钥明文 | 见第 5 节（**已确认的设计决定**，不要改） |
 | God Object 剓余 | `gate_client.py` 1207 行（7 种职责）、`event_window.py` 974 行；`_execute_entry` 235 行 |
