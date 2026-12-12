@@ -35,6 +35,12 @@ DEFAULTS: dict[str, Any] = {
     "fed_fomc_enabled": True,
     "ff_calendar_enabled": True,
     "fed_rss_enabled": True,
+    "crypto_rss_enabled": True,
+    "crypto_poll_sec": 180,
+    # Live feed measured 9/30 A-grade hits (mostly the "quantum" theme): record + review by default,
+    # opening a COOLDOWN per headline is opt-in.
+    "crypto_rss_auto_window": False,
+    "crypto_rss_max_age_hours": 6,
     "news_poll_sec": 300,
     "confirm_poll_min": 15,
     "webhook_max_bytes": 65536,

@@ -578,6 +578,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - ✅ ETF 净流入（Farside 尽力而为解析，EOD，仅告警，不参与决策）。每 15 分钟轮询，源连续失败 3 次 `UNAVAILABLE`。
 - ✅ 外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。
 - ✅ 宏观发布日历：ForexFactory 周历 JSON（`adapters/economic_calendar.py`），只取 USD + High/Medium + 发布家族白名单，见 `docs/NewsIntel-v1.3.md`。
+- ✅ crypto 快讯：Cointelegraph RSS（`adapters/crypto_rss.py`）每 `crypto_poll_sec`(180s) 拉取 → 复用 `classify_headline` → 默认写 `ni_news_items` 并置 `review_status=pending`（P2 提醒），**不自动开窗**；要自动处置需显式开 `crypto_rss_auto_window`（实测整批 9/30 条被判 A，其中 8 条是 quantum 主题）。
 - ✅ FedWatch 探针已移除：CME 的 Akamai 边缘按**出口 IP** 封禁爬虫（响应体写明 "This IP address is blocked due to suspected web scraping activity"，换 UA 同样 403），且该探针每 15 分钟请求一次却从不产出概率，等于自己把 IP 送上名单。要 FedWatch 数据请走 CME DataMine / 付费 API 或人工录入。
 
 ### 15.7 NewsIntel 设置（`PUT /api/news/settings`）

@@ -142,14 +142,56 @@ fomc          : ok created=0 updated=32 total=32     ← 官方源正常，幂�
 macro releases: skipped / FAILED 429 (退避中)
 ```
 
-## 5. 未做：crypto 快讯
+## 5. crypto 快讯：RSS → 已有分类器
 
-缺口：现在只有手动推入 + Webhook，没有自动入口。方案（下一步）：
+### 5.1 实现
 
-1. `adapters/crypto_rss.py`：Cointelegraph（实测 200）为主，可再挂 CoinDesk / Decrypt；
-   每 2–5 分钟拉一次，`SeenItemIds` 去重（`fed_rss` 已有同款）；
-2. 文本 = `title + description`，直接喂**已有**的 `taxonomy.classify_headline()`（hack / 脱锚 /
-   SEC / quantum 那套规则），命中就 `POST /api/news/webhook/ingest` 或复用 `manual` 路径；
-3. A 级处置是"禁开仓 + 撤单"，几秒的新闻延迟不影响正确性，因此不需要付费快讯 API。
+`adapters/crypto_rss.py`：Cointelegraph RSS（实测 200，30 条/次）→ 复用 `fed_rss.parse_rss` 与
+`SeenItemIds`（解析 / 去重同一套），`runtime._maybe_crypto_rss` 每 `crypto_poll_sec`(180s) 拉一次：
 
-不建议：CryptoPanic（免费开发者档已停）、The Block RSS（403）、任何"伪装 UA 抓官网"的路。
+| 环节 | 处理 |
+| --- | --- |
+| 正文 | 共享解析器新增 `description`（CDATA 去 HTML），因为 hack/脱锚 的措辞常在正文里 |
+| 分类 | `taxonomy.classify_headline(title, body)` —— hack / depeg / SEC / quantum 那套规则不变 |
+| 门槛 | 只处理 `severity ∈ {A,B}`；`published_at` 超过 `crypto_rss_max_age_hours`(6h) 的丢弃（长时间宕机不重放旧闻） |
+| 落地 | 写 `ni_news_items`，`review_status="pending"` + P2 `news.crypto_candidate`；**默认不建窗口** |
+| 去重 | 每源一个 `SeenItemIds`，首次只 bootstrap 不重放 |
+| 健康 | 每源写 `ni_source_health`，一个源挂掉不影响另一个 |
+
+### 5.2 为什么默认不自动建窗
+
+开启前用真实 feed 量过：整批 30 条里 **9 条被判 A**，其中 8 条是 "quantum" 主题
+（`TECH_SWAN`）。每条 A 都会开一个 30 分钟 COOLDOWN ⇒ 一天能把交易时段淹掉。
+`open_cooldown_from_news` 自带的两个降噪闸门（confidence < medium 转复核、同 reason 24h 内 ≥3 次转复核）
+挡不住"第一天就来 8 条"。
+
+所以自动源默认走**「入库 + 复核队列」**：行会出现在已有的 pending 复核接口
+（`GET /api/news/...pending`、`POST .../review`），由人确认；想自动处置就显式打开
+`crypto_rss_auto_window=true`。加 6 小时时效窗后再测：最近 6h 的 A/B 候选是 **0 条**，
+说明噪声主要来自早期积压，而不是实时流。
+
+### 5.3 配置
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `crypto_rss_enabled` | `true` | 总开关（默认只入库） |
+| `crypto_poll_sec` | `180` | 轮询间隔 |
+| `crypto_rss_auto_window` | `false` | 打开后 A/B 命中自动开 COOLDOWN |
+| `crypto_rss_max_age_hours` | `6` | 超过这个年龄的条目丢弃 |
+
+### 5.4 验证
+
+```powershell
+cd backend
+.\.venv\Scripts\python -m pytest tests/unit/test_news_crypto_rss.py -q   # 8 passed
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 128 passed
+```
+
+覆盖：解析器带描述且去 HTML、单源失败隔离、首次只 bootstrap、新 hack/depeg 入库为 pending 且**无窗口**、
+`auto_window=true` 时确实开 COOLDOWN、重复 guid 与超龄条目被丢弃、普通行情稿不入库、健康行上报。
+
+### 5.5 明确不做的
+
+- The Block RSS / BLS `.ics`：403（按出口 IP），见 §2；
+- CryptoPanic：免费档已停，不引入付费依赖；
+- 任何"伪装 UA 抓官网"的方案：只会让 IP 更快进黑名单（`CLAUDE.md` §6）。

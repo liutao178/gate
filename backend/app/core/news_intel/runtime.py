@@ -8,7 +8,13 @@ from typing import Any, Optional
 
 from sqlalchemy import select
 
-from app.core.news_intel.adapters import economic_calendar, etf_flow, fed_rss, fomc_calendar
+from app.core.news_intel.adapters import (
+    crypto_rss,
+    economic_calendar,
+    etf_flow,
+    fed_rss,
+    fomc_calendar,
+)
 from app.core.news_intel.calendar_sync import seed_templates
 from app.core.news_intel.cooldown import open_cooldown_from_news
 from app.core.news_intel.event_window import event_window_manager
@@ -34,6 +40,8 @@ class NewsIntelRuntime:
         self._last_confirm = 0.0
         self._last_news_poll = 0.0
         self._fed_rss_seen = fed_rss.SeenItemIds()
+        self._last_crypto_poll = 0.0
+        self._crypto_seen = crypto_rss.new_seen_trackers()
         self._calendar_ok_at: Optional[datetime] = None
         self._last_done: float = time.monotonic()  # last COMPLETED tick (health signal)
         self._unhealthy_since: Optional[float] = None
@@ -305,6 +313,7 @@ class NewsIntelRuntime:
             await event_window_manager.tick(session, settings, cfg, now)
             await self._maybe_daily_archive(session, cfg, now)
             await self._maybe_fed_rss(session, settings, cfg, now)
+            await self._maybe_crypto_rss(session, settings, cfg, now)
             await self._maybe_confirm(session, cfg, now)
             await self._update_trust(session, cfg, now)
 
@@ -391,6 +400,100 @@ class NewsIntelRuntime:
 
         if opened:
             metrics["fed_rss_cooldown_opened"] = int(metrics.get("fed_rss_cooldown_opened") or 0) + opened
+            await event_window_manager.tick(session, settings, cfg, now)
+        await session.commit()
+
+    async def _maybe_crypto_rss(
+        self, session, settings, cfg: dict[str, Any], now: datetime
+    ) -> None:
+        """Crypto flash news -> classify_headline -> review queue (and optionally COOLDOWN).
+
+        Windows are NOT opened by default (`crypto_rss_auto_window=False`). Measured on the live
+        Cointelegraph feed (2026-12-12): 9 of 30 items classified A — eight of them the long-running
+        "quantum" theme. Opening a 30-minute entry block for each would stop trading for hours, which
+        is why an automatic feed starts as "record + pending review" and the switch is explicit.
+        """
+        if not bool(cfg.get("crypto_rss_enabled", True)):
+            return
+        interval = float(cfg.get("crypto_poll_sec") or 180)
+        if self._last_crypto_poll and (now.timestamp() - self._last_crypto_poll) < interval:
+            return
+        self._last_crypto_poll = now.timestamp()
+
+        items, failed = await crypto_rss.fetch_all()
+        for name in crypto_rss.SOURCE_NAMES:
+            await self._set_health(
+                session, name, ok=name not in failed, detail=None if name not in failed else "fetch failed"
+            )
+        metrics = bus.news_intel.setdefault("metrics", {})
+        metrics["crypto_rss_last_poll_at"] = now.isoformat()
+        metrics["crypto_rss_last_batch"] = len(items)
+        if not items:
+            await session.commit()
+            return
+
+        auto_window = bool(cfg.get("crypto_rss_auto_window", False))
+        max_age_h = float(cfg.get("crypto_rss_max_age_hours") or 6)
+        newest_first: dict[str, list[Any]] = {}
+        for name, item in items:
+            newest_first.setdefault(name, []).append(item)
+
+        stored = opened = 0
+        for name, source_items in newest_first.items():
+            tracker = self._crypto_seen.setdefault(name, fed_rss.SeenItemIds())
+            ids = [i.id for i in source_items]
+            if not tracker.bootstrapped:
+                tracker.bootstrap(ids)
+                metrics[f"crypto_rss_bootstrapped_{name}"] = len(ids)
+                continue
+            for item in reversed(source_items):  # oldest first
+                if not tracker.observe(item.id):
+                    continue
+                if item.published_at is not None:
+                    age_h = (now - item.published_at).total_seconds() / 3600.0
+                    if age_h > max_age_h:
+                        continue  # a long outage must not replay yesterday's headlines
+                hit = classify_headline(item.title, item.description)
+                if hit.severity not in {"A", "B"}:
+                    continue
+                row = NiNewsItem(
+                    source=name,
+                    title=item.title[:512],
+                    body=(item.description or None),
+                    url=item.link,
+                    published_at=item.published_at or now,
+                    category=hit.category,
+                    tags_json=[hit.reason],
+                    severity=hit.severity,
+                    confidence=hit.confidence,
+                    scope=hit.scope,
+                    symbols_json=hit.symbols or None,
+                    raw_json={"guid": item.id, "auto": True},
+                )
+                session.add(row)
+                await session.commit()
+                await session.refresh(row)
+                stored += 1
+                if auto_window:
+                    if await open_cooldown_from_news(
+                        session, news=row, cfg=cfg, settings=settings, now=now
+                    ) is not None:
+                        opened += 1
+                else:
+                    # Same queue the UI already exposes; a human (or a later confidence bump) decides.
+                    row.review_status = "pending"
+                    await notifier.emit(
+                        event_key="news.crypto_candidate",
+                        level="P2",
+                        title="快讯候选待复核",
+                        message=f"[{hit.severity}/{hit.reason}] {item.title[:160]}",
+                        dedupe_key=f"ni-crypto-{item.id}",
+                    )
+            await session.commit()
+
+        metrics["crypto_rss_stored"] = int(metrics.get("crypto_rss_stored") or 0) + stored
+        if opened:
+            metrics["crypto_rss_cooldown_opened"] = int(metrics.get("crypto_rss_cooldown_opened") or 0) + opened
             await event_window_manager.tick(session, settings, cfg, now)
         await session.commit()
 

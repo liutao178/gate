@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import html
 import logging
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +23,8 @@ class FedRssItem:
     title: str
     link: str | None
     published_at: datetime | None
+    # Only used by `crypto_rss`: hack / depeg wording often lives in the body, not the headline.
+    description: str = ""
 
 
 class SeenItemIds:
@@ -58,6 +62,17 @@ def _text(el: Optional[ET.Element]) -> str:
     if el is None or el.text is None:
         return ""
     return el.text.strip()
+
+
+_TAG = re.compile(r"<[^>]+>")
+
+
+def _plain(raw: str, limit: int = 2000) -> str:
+    """CDATA descriptions carry HTML; the classifier wants text."""
+    if not raw:
+        return ""
+    text = _TAG.sub(" ", html.unescape(raw))
+    return " ".join(text.split())[:limit]
 
 
 def _parse_pubdate(raw: str) -> datetime | None:
@@ -98,8 +113,22 @@ def parse_rss(xml_text: str) -> list[FedRssItem]:
                 or _text(ent.find("updated"))
                 or _text(ent.find("published"))
             )
+            description = _plain(
+                _text(ent.find("a:summary", ns))
+                or _text(ent.find("a:content", ns))
+                or _text(ent.find("summary"))
+                or _text(ent.find("content"))
+            )
             if title:
-                out.append(FedRssItem(id=guid[:256], title=title[:512], link=link, published_at=published))
+                out.append(
+                    FedRssItem(
+                        id=guid[:256],
+                        title=title[:512],
+                        link=link,
+                        published_at=published,
+                        description=description,
+                    )
+                )
         return out
 
     out = []
@@ -110,7 +139,16 @@ def parse_rss(xml_text: str) -> list[FedRssItem]:
         link = _text(item.find("link")) or None
         guid = _text(item.find("guid")) or link or title
         published = _parse_pubdate(_text(item.find("pubDate")))
-        out.append(FedRssItem(id=guid[:256], title=title[:512], link=link, published_at=published))
+        description = _plain(_text(item.find("description")))
+        out.append(
+            FedRssItem(
+                id=guid[:256],
+                title=title[:512],
+                link=link,
+                published_at=published,
+                description=description,
+            )
+        )
     return out
 
 
