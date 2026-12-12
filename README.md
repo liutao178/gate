@@ -21,6 +21,8 @@
 # .\start-all.ps1 -ShowWindows   # 调试：每个服务单独开窗口
 ```
 
+> 执行策略为 Restricted 的机器（Windows 默认）直接双击 `start-all.cmd` / `stop-all.cmd` 即可，两个 `.cmd` 只是用 `-ExecutionPolicy Bypass` 包一层，不修改系统设置。
+
 默认无控制台窗口；日志在 `.run\logs\`。单独调试仍可用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1`。
 
 - 前端：http://127.0.0.1:5173（顶栏切换 **Gate / 黄金**）
