@@ -238,16 +238,55 @@ CLAUDE.md §1 要求 `backend/` 与 `gold-backend/` 的 `strategy_engine.py` / `
 
 ---
 
+### 2.13 评审修复（2026-12-12）
+
+静态评审发现的真 bug 与两处隐患，均已修并配用例。
+
+**① `UNKNOWN` 意图的历史查询失败被当成“无历史”缓存（真 bug）**
+
+`_release_unknown_intents` 原先把异常写进 `history[symbol] = []`，下一轮 `if symbol not in history`
+就短路，同一品种的**第二个**意图不会再查历史，直接进入“持仓一致→FAILED”分支——
+正是文档要求“保持阻断”的那条路径。现已改用 `unreachable` 集合（失败不入缓存），
+并补用例：`list_finished_orders` 抛 503 时，同品种两个意图必须都留在 `UNKNOWN`。
+
+> 该用例已反向验证：把代码改回旧写法时测试失败，恢复后通过。
+
+**② 回填与 WS 首帧竞争，导致“回填成功但没生效”**
+
+`merge_klines` 只向前合并，而 WS 的 candlestick 首帧会先占住当前桶 → 历史全被丢弃，
+而 `done` 只看 `failed`，于是 4h 永久停在 1/40。两处修正：
+
+- `backfill_once`：缓冲不足 `NEEDED_BARS` 时先 `clear()` 再合并（此时没有策略在读这些 bar，
+  重建安全；缓冲已就绪时仍然绝不改写历史）；
+- `_backfill_attempt`：`done` 还要求每个周期合并后 ≥ `NEEDED_BARS`，否则继续重试并记入
+  `bus.kline_backfill["short"]`（不给“取不到历史”的 P1 误报）。
+
+**③ 运行中 mock → 实盘不清空行情缓冲**
+
+`PUT /api/settings` 切到 TESTNET/LIVE 会强制 `mock_market=false` 且不重启：500 根 mock bar 会与
+真实序列混在一起，`_candle_buckets` 里残留的 mock OHLC 会让第一个真实 tick 变成一根巨大振幅的 bar
+（ATR 暴增 → 止损被拉宽）。现在 `_last_use_ws` 发生变化时调 `_reset_market_buffers()`：
+清空 `bus.klines` / `_candle_buckets`、重置 `_backfill_done` 并请求一次补拉。
+
+**④ 其他**
+
+- `_refresh_market_state` 只看当前跟踪的品种（从 `allowed_symbols` 移除的品种不会再用一个永久过期的
+  时间戳把开仓永久堵住）；
+- 删掉 `"ts": ts if ts > 1_000_000_000 else ts` 这个恒等式；
+- CLAUDE.md 的测试计数同步为 111。
+
+---
+
 ## 3. 验证
 
 ```powershell
 cd backend
-.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q     # 107 passed
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q     # 111 passed
 .\.venv\Scripts\python -m ruff check app tests scripts
 cd ..\frontend; npm run typecheck; npm run lint
 ```
 
-`tests/unit/test_market_feed_history.py`（18 例）覆盖：
+`tests/unit/test_market_feed_history.py`（26 例）覆盖：
 
 - `merge_klines` 的追加 / 去重 / 拒绝改写历史；
 - 回填覆盖 4 个周期、单周期失败不影响其他、`mock_market` 不发请求；
@@ -266,7 +305,8 @@ UNKNOWN 意图释放的四个场景（`_unknown_intent_is_released_only_after_co
 历史有单 -> FILLED、无单且持仓一致 -> FAILED、无单但持仓不一致 -> 继续堵。
 
 成交量与请求量：`test_market_feed_history.py` 新增四例（ticker 不造量、candle 真值回灌并能在后续 tick 保留、
-新 bar 沿用回填值、mock 显式累加）；`test_p0_fixes.py` 新增 `_stop_rest_poll_makes_one_positions_call_per_pass`
+新 bar 沿用回填值、mock 显式累加）；另有四例覆盖回填与 WS 首帧的竞争（重建/不重建/短历史不置 done）
+以及 mock → 实盘切换时丢弃仿真 bar；`test_p0_fixes.py` 新增 `_stop_rest_poll_makes_one_positions_call_per_pass`
 断言两个符号只发一次 `get_positions`。
 
 Testnet 端到端（2026-12-12，`scripts/testnet_liq_guard_e2e.py`）：A/B/C/E/F/D 六场景 **37/37 通过**，

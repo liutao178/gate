@@ -263,6 +263,14 @@ WS 断线走 `_tick_rest`，它只能发布**交易所真实价格**（`meta["ra
 - **不得在降级期间喂 K 线**（旧实现每 0.5s 拿冻结价调 `_update_candle`）。冻结价生成的平线会永久
   留在 `bus.klines` 里，压小 ATR，连带把每根 ATR 止损的距离压到贴身。
 
+### 换行情源时必须清空缓冲
+
+mock ↔ 实盘切换（`PUT /api/settings` 强制 `mock_market=false`，不重启）要走
+`MarketFeed._reset_market_buffers()`：500 根仿真 bar 与真实序列混在一起、`_candle_buckets` 残留的
+mock OHLC 会让第一个真实 tick 变成一根巨大振幅的 bar（ATR 暴增 → 止损被拉宽）。
+
+回填侧同理：缓冲不足 `NEEDED_BARS` 时允许重建（此时没有策略在读），已就绪时绝不改写历史。
+
 开仓判定必须保持 `open_blocked_stale_market = (价格不新鲜) or (处于 REST 兜底)`：REST 真价只让
 止损和仪表盘变准，**不解除开仓禁令**。
 
@@ -297,7 +305,7 @@ cd backend
 .\start-gold-backend.ps1 # :8001
 .\start-frontend.ps1     # :5173
 
-# 测试（78 passed）
+# 测试（111 passed）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
 

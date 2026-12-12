@@ -81,11 +81,26 @@ class MarketFeed:
         self._gap_fill_requested = False
         self._backfill_alerted = False
         self._last_rest_tick = 0.0
+        self._last_use_ws: Optional[bool] = None
 
     # How many past bars to synthesise per symbol/timeframe in mock mode.
     # Two reasons: the chart has something to draw, and `_evaluate_strategies`
     # skips any timeframe with fewer than 40 candles (so nothing ever traded in mock).
     MOCK_HISTORY_BARS = 500
+
+    def _reset_market_buffers(self, reason: str) -> None:
+        """Throw away simulated bars before real ones (or the reverse).
+
+        Nothing else clears `bus.klines`: 500 mock bars per key (seeded at a made-up price) would
+        otherwise merge into the real series, and `_candle_buckets` holding a mock OHLC in the current
+        bucket makes the first real tick one giant bar — which inflates ATR and widens every stop.
+        """
+        series = len(bus.klines)
+        bus.klines.clear()
+        self._candle_buckets.clear()
+        self._backfill_done = False
+        self._gap_fill_requested = True
+        logger.info("market buffers cleared on %s (%d series)", reason, series)
 
     def seed_mock_history(self) -> None:
         """Fill `bus.klines` with plausible past bars around the current price.
@@ -178,6 +193,10 @@ class MarketFeed:
                     symbols = self._symbols_from(settings)
                     use_ws = not settings.mock_market
                     max_age = int(settings.max_market_data_age_ms or 5000)
+                    if self._last_use_ws is not None and self._last_use_ws != use_ws:
+                        # Switching at runtime (PUT /api/settings) must not mix the two price series.
+                        self._reset_market_buffers("mock -> live" if use_ws else "live -> mock")
+                    self._last_use_ws = use_ws
 
                     if use_ws:
                         await self._ensure_ws(
@@ -189,7 +208,7 @@ class MarketFeed:
                             await self._enter_degraded(settings, symbols[:8])
                         else:
                             await self._leave_degraded()
-                        self._refresh_market_state(max_age)
+                        self._refresh_market_state(max_age, symbols[:8])
                         await self._evaluate_strategies(session)
                     else:
                         if self._ws_mode_active:
@@ -273,19 +292,23 @@ class MarketFeed:
             dedupe_key="ws-recovered",
         )
 
-    def _refresh_market_state(self, max_age_ms: int) -> None:
+    def _refresh_market_state(self, max_age_ms: int, symbols: list[str]) -> None:
         """Classify the feed and decide whether NEW opens are allowed.
 
         Two separate questions, deliberately answered conservatively:
         * is the price real and fresh?  -> `market_source`, and what stops/dashboard see
         * may we open?                  -> also requires a live WS. Fresh REST prices keep stops
           and the UI honest, but they do not re-open the gate (fail-closed).
+
+        Only the symbols the feed is currently tracking are considered: a symbol dropped from
+        `allowed_symbols` would otherwise keep a forever-stale timestamp and block opens until restart.
         """
         now = int(time.time() * 1000)
         price_fresh = bool(self._last_price_ok_ms) and now - self._last_price_ok_ms <= max_age_ms
         if price_fresh:
-            for ts in list(bus.price_ts_ms.values()):
-                if now - ts > max_age_ms:
+            for sym in symbols:
+                ts = bus.price_ts_ms.get(sym)
+                if ts is None or now - ts > max_age_ms:
                     price_fresh = False
                     break
         if price_fresh:
@@ -333,11 +356,15 @@ class MarketFeed:
             bus.kline_backfill = {"done": True, "filled": {}, "failed": [], "skipped": "mock_market"}
             return True
         report = await self.backfill_once(settings, self._symbols_from(settings))
+        short = [key for key in report["filled"] if len(bus.klines.get(key) or []) < NEEDED_BARS]
         bus.kline_backfill = {
-            "done": not report["failed"],
+            "done": not report["failed"] and not short,
             "filled": dict(report["filled"]),
             "failed": list(report["failed"]),
+            "short": short,
         }
+        if short:
+            logger.info("kline backfill still short after merge: %s", ", ".join(short))
         if report["failed"]:
             if not self._backfill_alerted:
                 self._backfill_alerted = True
@@ -352,10 +379,10 @@ class MarketFeed:
                     dedupe_key="kline-backfill",
                 )
             return False
-        self._backfill_done = True
+        self._backfill_done = not short
         self._gap_fill_requested = False
         self._backfill_alerted = False
-        return True
+        return not short
 
     async def backfill_once(self, settings: Any, symbols: list[str]) -> dict[str, Any]:
         """One REST history pass over `symbols` x `BACKFILL_TFS`. Never raises per pair."""
@@ -374,6 +401,13 @@ class MarketFeed:
                 if not bars:
                     failed.append(f"{key}: empty")
                     continue
+                buf = bus.klines.get(key)
+                if buf and len(buf) < NEEDED_BARS:
+                    # The live feed opened the current bucket before this history arrived, and the
+                    # monotonic merge would drop every older bar. With fewer than NEEDED_BARS bars no
+                    # strategy is consuming them yet, so rebuilding here is safe (and necessary:
+                    # otherwise "backfill succeeded" while 4h stays at 1/40 forever).
+                    buf.clear()
                 filled[key] = bus.merge_klines(key, bars)
         if filled:
             logger.info(
@@ -504,7 +538,7 @@ class MarketFeed:
                                 continue
                             ts = int(row.get("t") or time.time())
                             candle = {
-                                "ts": ts if ts > 1_000_000_000 else ts,
+                                "ts": ts,
                                 "open": float(row.get("o") or 0),
                                 "high": float(row.get("h") or 0),
                                 "low": float(row.get("l") or 0),

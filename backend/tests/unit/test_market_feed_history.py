@@ -191,7 +191,7 @@ def test_ws_silence_prefers_the_last_message(feed):
 
 def test_stale_market_blocks_opens_and_labels_the_source(feed):
     feed._last_price_ok_ms = 0
-    feed._refresh_market_state(5000)
+    feed._refresh_market_state(5000, ["BTC_USDT"])
 
     assert bus.open_blocked_stale_market is True
     assert bus.market_source in {"gate-ws-stale", "gate-ws-error"}
@@ -200,7 +200,7 @@ def test_stale_market_blocks_opens_and_labels_the_source(feed):
 def test_fresh_ws_price_opens_the_gate(feed):
     bus.set_price("BTC_USDT", Decimal("100"), Decimal("100"))
     feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
-    feed._refresh_market_state(5000)
+    feed._refresh_market_state(5000, ["BTC_USDT"])
 
     assert bus.open_blocked_stale_market is False
     assert bus.market_source == "gate-ws"
@@ -212,7 +212,7 @@ def test_fresh_rest_price_still_blocks_opens(feed):
     feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
     feed._rest_fallback = True
 
-    feed._refresh_market_state(5000)
+    feed._refresh_market_state(5000, ["BTC_USDT"])
 
     assert bus.market_source == "gate-rest"
     assert bus.open_blocked_stale_market is True
@@ -221,7 +221,7 @@ def test_fresh_rest_price_still_blocks_opens(feed):
 def test_rest_fallback_with_a_stale_quote_is_named_stale(feed):
     feed._rest_fallback = True
     feed._last_price_ok_ms = 1
-    feed._refresh_market_state(5000)
+    feed._refresh_market_state(5000, ["BTC_USDT"])
 
     assert bus.market_source == "gate-rest-stale"
     assert bus.open_blocked_stale_market is True
@@ -231,7 +231,7 @@ def test_ws_error_is_surfaced_in_the_source_label(feed):
     feed._ws_error = "gate_ws import failed: no module named gate_ws"
     feed._last_price_ok_ms = 0
 
-    feed._refresh_market_state(5000)
+    feed._refresh_market_state(5000, ["BTC_USDT"])
 
     assert bus.market_source == "gate-ws-error"
     assert bus.open_blocked_stale_market is True
@@ -335,3 +335,65 @@ def test_mock_feed_supplies_its_own_volume(feed):
     feed._update_candle("BTC_USDT", "15m", 900, 40010.0, now + 1, volume_delta=1.5)
 
     assert bus.get_klines("BTC_USDT", "15m")[-1]["volume"] == 3.0
+
+
+# ------------------------------------------------------- backfill vs the live feed's first bar
+async def test_backfill_rebuilds_a_buffer_the_live_feed_opened_first(feed, monkeypatch):
+    """A WS candle can land before the REST history: the monotonic merge would then drop all of it."""
+    live_ts = 1_700_000_000 - (1_700_000_000 % 900)
+    bus.append_kline("BTC_USDT:15m", {"ts": live_ts, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 3})
+
+    async def fake_candles(_s, _symbol, _tf, *, limit=300):  # noqa: ANN001
+        return _bars(300)  # oldest..newest, all before/at the live bar
+
+    monkeypatch.setattr(gate_client, "get_candlesticks", fake_candles)
+
+    await feed.backfill_once(_settings(), ["BTC_USDT"])
+
+    # Without the rebuild this would be 1 bar (everything older than the live tail is dropped).
+    assert len(bus.get_klines("BTC_USDT", "15m")) == 300
+
+
+async def test_backfill_keeps_a_synced_buffer(feed, monkeypatch):
+    """Once the buffer is strategy-ready, history is never rewritten mid-session."""
+    for i in range(NEEDED_BARS + 5):
+        bus.append_kline(
+            "BTC_USDT:15m",
+            {"ts": 1_700_000_000 + i * 900, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1},
+        )
+
+    async def fake_candles(_s, _symbol, _tf, *, limit=300):  # noqa: ANN001
+        return _bars(300, start=1_000_000_000)
+
+    monkeypatch.setattr(gate_client, "get_candlesticks", fake_candles)
+
+    await feed.backfill_once(_settings(), ["BTC_USDT"])
+
+    assert len(bus.get_klines("BTC_USDT", "15m")) == NEEDED_BARS + 5
+
+
+async def test_backfill_is_not_done_while_the_buffer_is_short(feed, monkeypatch):
+    async def thin_history(_s, _symbol, _tf, *, limit=300):  # noqa: ANN001
+        return _bars(5, start=1_700_000_000)  # a freshly listed contract: the exchange has little
+
+    monkeypatch.setattr(gate_client, "get_candlesticks", thin_history)
+
+    done = await feed._backfill_attempt(_settings())
+
+    assert done is False
+    assert bus.kline_backfill["short"], bus.kline_backfill
+    assert feed._backfill_done is False  # so the loop retries instead of declaring victory
+
+
+# ------------------------------------------------------- mock -> live transition
+def test_switching_to_a_real_feed_drops_simulated_bars(feed):
+    feed.seed_mock_history()
+    assert bus.klines["BTC_USDT:15m"]
+    feed._backfill_done = True
+
+    feed._reset_market_buffers("mock -> live")
+
+    assert bus.klines == {}
+    assert feed._candle_buckets == {}  # a stale mock OHLC would make the first real tick a huge bar
+    assert feed._backfill_done is False
+    assert feed._gap_fill_requested is True
