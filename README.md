@@ -29,7 +29,7 @@
 - Gate 健康：http://127.0.0.1:8000/health/ready
 - 黄金健康：http://127.0.0.1:8001/health/ready
 - 可观测性：`/api/metrics/*`（Gate）
-- 单实例锁：`%LOCALAPPDATA%\gate-ai-trader\instance.lock`
+- 单实例锁：`%LOCALAPPDATA%\gate-ai-trader\instance.lock`（Gate）· `gold-backend/data/instance.lock`（黄金）
 - Watchdog 心跳：`%LOCALAPPDATA%\gate-ai-trader\watchdog.heartbeat`
 - SQLite：`backend/data/gate_ai_trader.db`（Gate）· `gold-backend/data/gold_trader.db`（黄金）
 
