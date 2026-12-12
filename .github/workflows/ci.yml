@@ -40,14 +40,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.lock
 
-      - name: Strategy copies must stay identical
-        # CLAUDE.md §1: backend/app/core/{strategy_engine,indicators}.py and their gold-backend twins
-        # are kept byte-identical by hand. Diverging raises nothing - it silently makes Gate and gold
-        # compute different signals from the same params_json.
+      - name: Shared copies must stay identical
+        # CLAUDE.md §1: backend/app/core/{strategy_engine,indicators}.py and gold-backend/app/core/
+        # clock.py are kept byte-identical by hand. Diverging raises nothing - it silently makes
+        # Gate and gold compute different signals from the same params_json (or tell time
+        # differently). Anything added to this list must be identical in both trees, comments
+        # included: a self-referential docstring broke that rule the day clock.py was added.
         run: |
-          for f in strategy_engine.py indicators.py; do
+          for f in app/core/strategy_engine.py app/core/indicators.py app/core/clock.py; do
             echo "--- $f"
-            diff -u "../gold-backend/app/core/$f" "app/core/$f"
+            diff -u "../gold-backend/$f" "$f"
           done
 
       - name: Lint

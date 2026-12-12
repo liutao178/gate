@@ -16,7 +16,7 @@ while going through a timezone-aware API, so:
 If you ever need an aware datetime, do not use these — build it with
 `datetime.now(timezone.utc)` and convert at the boundary.
 
-Twin of `backend/app/core/clock.py`: the two backends are separate packages (`app`) in
+Twin of the other backend's `app/core/clock.py`: the two backends are separate packages (`app`) in
 separate venvs and cannot import each other (CLAUDE.md §6), so this file is duplicated. Keep the
 two identical; drift here is loud (a `TypeError` on naive/aware mixing), not silent.
 """

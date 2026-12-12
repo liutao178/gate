@@ -796,7 +796,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - 警告策略：`pytest.ini` 为 `filterwarnings = error`，新依赖的弃用警告会当场变红；仅 `fastapi` 0.165 的 `opentelemetry._logs` 一条带原因豁免。已知警告清零前是 832 条。
 - 黄金后端：单独一个 `windows-latest` job（唯一在 Windows 上跑的 job，因为 `MetaTrader5` 只有 win_amd64 wheel）——`ruff check app`（`gold-backend/ruff.toml`，规则集与后端对齐）+ `import app.main` 冒烟 + `init_db()` 建表冒烟。无测试套件。
 - 前端：`npx tsc -b --noEmit` + `npx eslint src` + `npm run build`；本地脚本 `npm run lint / typecheck / build / format`。
-- 策略副本卡口：CI 里对 `backend/` 与 `gold-backend/` 的 `strategy_engine.py` / `indicators.py` 跑 `diff -u`，单边修改直接失败（G-26）。
+- 副本卡口：CI 里对 `backend/` 与 `gold-backend/` 的 `app/core/{strategy_engine,indicators,clock}.py` 跑 `diff -u`，单边修改或注释不一致直接失败（G-26）。
 - 未接入：`ruff format` 与 prettier 不进 CI（不强制格式化），无 git hook，靠 CI 拦。
 
 ---

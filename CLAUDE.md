@@ -10,22 +10,28 @@
 
 ## 1. 策略代码有两份副本（最高危）
 
-以下两个文件在 `backend/` 和 `gold-backend/` 下**各有一份，内容逐字节相同**：
+以下文件在 `backend/` 和 `gold-backend/` 下**各有一份，内容逐字节相同**：
 
 ```
 app/core/indicators.py          # EMA / RSI / ATR / K线转换
 app/core/strategy_engine.py     # evaluate_strategy / suggest_stops
+app/core/clock.py               # naive-UTC 时间助手（§3）
 ```
 
 **修改其中任何一个，必须同步修改另一个。**
 
 只改一边不会报错。它只会让黄金和 Gate 用同一份 `params_json` 算出不同信号——而两个通道跑在不同进程、不同数据库里，没有任何机制会发现这件事。
 
+CI 会对这三个文件跑 `diff -u`（`.github/workflows/ci.yml` 的 “Shared copies must stay identical”）。
+新增副本时记得把它加进那个循环——`clock.py` 诞生当天就漏过一次，
+而且它当时的两份注释各写了对方的路径，于是两份永不相等。注释也不能自指。
+
 检查是否同步：
 
 ```bash
 diff backend/app/core/strategy_engine.py gold-backend/app/core/strategy_engine.py
 diff backend/app/core/indicators.py      gold-backend/app/core/indicators.py
+diff backend/app/core/clock.py           gold-backend/app/core/clock.py
 ```
 
 **为什么是复制而不是共享**：黄金平台没有 REST API，必须通过 `MetaTrader5` 包连本地 MT5 终端，所以两个后端是独立进程、独立 venv。这是执行层的差异，不是策略逻辑的差异——**策略数学本身与市场无关，理论上该共享**。
@@ -117,7 +123,8 @@ dst.close(); src.close()
 - **不要改成 aware datetime**。写进去不报错，但 SQLAlchemy 会带偏移量存，之后与历史行比较全错。
   `tests/unit/test_clock.py` 钉住了“naive + UTC”两条。
 - 真需要 aware 时间时，在边界处自己用 `datetime.now(timezone.utc)` 转换，不要污染存储层。
-- `gold-backend/app/core/clock.py` 是同一份副本（两个包都叫 `app`，无法互相 import）——改一边必须同步另一边。
+- `gold-backend/app/core/clock.py` 是同一份副本（两个包都叫 `app`，无法互相 import）——两份文件必须**逐字节**相同，
+  连注释也不能自指（写“the other backend's”而不是写出对方路径），CI 的副本卡口会比对它。
 
 ### 测试里警告即错误
 
@@ -357,7 +364,8 @@ cd backend
 .\start-frontend.ps1     # :5173
 
 # 依赖：requirements.txt 只写 floor，CI 装的是 requirements.lock（按本机已装版本生成）
-# 改完 requirements.txt 必须重生成 lock，完整命令在 requirements.txt 头注释里
+# 改完 requirements.txt 必须重生成 lock；完整两步命令在 requirements.txt 头注释里
+# （需要 `uv` 在 PATH 上；`--no-upgrade` 单跑不能代替第一步，它只复用现有 pin）
 cd backend
 uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock
 
@@ -371,8 +379,10 @@ cd backend
 .\.venv\Scripts\python -m ruff check app tests scripts --fix
 
 # Lint（黄金，配置在 gold-backend/ruff.toml，CI 里是 windows-latest job）
+# 黄金 venv 里没装 ruff（它是 CI-only 工具）——借用 Gate venv 的那份，
+# ruff 会从被检查文件所在目录找到 gold-backend/ruff.toml。
 cd gold-backend
-.\.venv\Scripts\python -m ruff check app
+..\backend\.venv\Scripts\python -m ruff check app
 
 cd frontend
 npm run lint        # eslint src
