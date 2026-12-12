@@ -8,6 +8,8 @@
 ## 环境要求（Windows 首选）
 
 - Python 3.13（CI、`backend/.venv`、`gold-backend/.venv` 统一这一个版本；依赖由 `requirements.lock` 锁定）
+  核对方式：`backend\.venv\Scripts\python -V`，或看 `.venv\pyvenv.cfg` 里的 `home`。
+  注意 `uv python list` 里的 3.14.10 后面写的是 `<download available>`——那是**可下载**的构建，不是本机已装的。
 - Node.js 20+（仅前端）
 
 ## 一键启动

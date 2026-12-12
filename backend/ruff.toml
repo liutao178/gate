@@ -10,7 +10,7 @@
 #   .\.venv\Scripts\python -m ruff check app tests scripts --fix
 
 line-length = 120
-target-version = "py311"
+target-version = "py313"
 extend-exclude = [".venv", "data", "alembic/versions"]
 
 [lint]

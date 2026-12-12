@@ -4,8 +4,8 @@
 # worth failing on for Gate is worth failing on here. Keep the `select` / `ignore` lists equal
 # when you touch either file — drift means a gold file can pass CI while the Gate twin fails.
 #
-# `target-version` follows the interpreter the gold channel actually runs on (3.13), not the
-# Gate backend's 3.11.
+# `target-version` is 3.13 in both backends: it is the interpreter pyvenv.cfg declares for
+# `backend/.venv` and `gold-backend/.venv`, and the one CI runs. One number, three places.
 #
 # Run:
 #   cd gold-backend
