@@ -22,15 +22,23 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          # The trading box runs 3.13 — the same interpreter as `backend/.venv` (pyvenv.cfg) and
+          # `gold-backend/.venv`. Testing 3.11 here only proved the code ran on an interpreter
+          # nobody uses; asyncio behaviour differs between minors, and this system is one big
+          # asyncio program.
+          python-version: "3.13"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements.lock
 
       - name: Install dependencies
+        # The lock pins every transitive dependency to the versions this machine actually runs
+        # (see requirements.txt for how it is regenerated). `requirements.txt` alone left pip
+        # free to pull a different minor version on any given day.
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff
+          pip install -r requirements.lock
 
       - name: Strategy copies must stay identical
         # CLAUDE.md §1: backend/app/core/{strategy_engine,indicators}.py and their gold-backend twins

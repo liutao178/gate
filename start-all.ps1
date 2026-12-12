@@ -78,7 +78,8 @@ function Ensure-GateBackend {
     }
   }
   if (-not $SkipInstall) {
-    .\.venv\Scripts\python -m pip install -r requirements.txt
+    # Install the lock, not the floors: requirements.txt says what is allowed, the lock says what runs.
+    .\.venv\Scripts\python -m pip install -r requirements.lock
   }
 }
 
@@ -94,7 +95,7 @@ function Ensure-GoldBackend {
   }
   New-Item -ItemType Directory -Force -Path .\data | Out-Null
   if (-not $SkipInstall) {
-    .\.venv\Scripts\python -m pip install -r requirements.txt
+    .\.venv\Scripts\python -m pip install -r requirements.lock
   }
 }
 

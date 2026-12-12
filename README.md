@@ -7,7 +7,7 @@
 
 ## 环境要求（Windows 首选）
 
-- Python 3.11+（已在 3.13 验证）
+- Python 3.13（CI、`backend/.venv`、`gold-backend/.venv` 统一这一个版本；依赖由 `requirements.lock` 锁定）
 - Node.js 20+（仅前端）
 
 ## 一键启动

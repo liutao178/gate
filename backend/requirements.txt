@@ -1,3 +1,20 @@
+# Direct dependencies only: floors, not pins. Humans edit this file; CI installs the lock.
+#
+# requirements.lock is generated from THIS file, resolved against the versions the trading box
+# actually runs (Python 3.13, `backend/.venv`) but written as a *universal* resolution so the same
+# file installs on the ubuntu CI runner. That is the whole point: CI green now means "the box can
+# run this", and `pip install` on any given day can no longer pull a different minor version.
+#
+# Regenerate (uv >= 0.5):
+#   cd backend
+#   .\.venv\Scripts\python -m pip freeze > $env:TEMP\freeze.txt
+#   uv pip compile requirements.txt --universal --python-version 3.13 -c $env:TEMP\freeze.txt -o requirements.lock
+#   uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock
+#
+# The second pass only rewrites the header/annotations so the machine-specific -c path does not
+# leak into the committed file; it must not change a single pin. Editing requirements.lock by hand
+# is pointless — tests/unit/test_requirements_lock.py fails if the two files drift.
+
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 sqlalchemy[asyncio]>=2.0.36

@@ -322,6 +322,11 @@ cd backend
 .\start-gold-backend.ps1 # :8001
 .\start-frontend.ps1     # :5173
 
+# 依赖：requirements.txt 只写 floor，CI 装的是 requirements.lock（按本机已装版本生成）
+# 改完 requirements.txt 必须重生成 lock，完整命令在 requirements.txt 头注释里
+cd backend
+uv pip compile requirements.txt --universal --python-version 3.13 --no-upgrade -o requirements.lock
+
 # 测试（用例数随改动增长，以输出为准）
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit tests/chaos -q
