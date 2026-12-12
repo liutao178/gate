@@ -188,7 +188,8 @@ macro releases: skipped / FAILED 429 (退避中)
 ```powershell
 cd backend
 .\.venv\Scripts\python -m pytest tests/unit/test_news_crypto_rss.py -q   # 8 passed
-.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 128 passed
+.\.venv\Scripts\python -m pytest tests/unit/test_news_settings_api.py -q # 10 passed
+.\.venv\Scripts\python -m pytest tests/unit tests/chaos -q                # 138 passed
 ```
 
 覆盖：解析器带描述且去 HTML、单源失败隔离、首次只 bootstrap、新 hack/depeg 入库为 pending 且**无窗口**、
@@ -214,6 +215,33 @@ schema → `save_settings` → `load_settings` → mask 全链路；已反向验
 
 **③ 其它**：`crypto_rss.py` docstring 混了中文（已改回纯英文）；“本周过滤后 0 条”仍按失败处理
 （有每周失业金申请兜底，极罕见；健康卡变红正是想要的信号，不改）。
+
+**④ 守卫改成集合差（评审第二轮）**
+
+原用例只白名单了本轮新增的 5 个键，而 `DEFAULTS` 里另有 12 个键没在 `SettingsIn` 声明 —— 也就是
+下一次加 adapter 时这条测试不会替你拦。现在改成：
+
+```python
+missing = set(DEFAULTS) - set(SettingsIn.model_fields) - READ_ONLY_BY_DESIGN
+```
+
+其中 5 个操作员该调的补进了 schema（`block_entries_min_severity` / `stale_after_hours` /
+`etf_outflow_alert_usd` / `slippage_guard_before_sec` / `slippage_guard_after_sec`）；7 个列为
+只读设计：`calendar_poll_min`、`confirm_poll_min`（直接决定对 federalreserve.gov / Farside 的请求频率）、
+`lease_ttl_sec`、`lease_heartbeat_sec`、`tick_sec`、`atr_period`、`atr_timeframe`。
+已反向验证：往 `DEFAULTS` 里加一个假键，用例立刻报 `PUT would silently drop ['future_adapter_knob']`。
+
+**⑤ `crypto_rss_max_age_hours = 0` 被 falsy 回退吞掉**
+
+`float(cfg.get(...) or 6)` 会把“存了 0”变成 6 小时。两处都改成显式判空，schema 也从 `ge=0` 收紧到
+`gt=0`（0 没有合理语义：要么用默认，要么给个正数）。
+
+**⑥ 前端入口**
+
+消息情报设置抽屉新增五个控件（宏观发布日历 / crypto 快讯 / 轮询间隔 / 最大时效 / 快讯命中自动进窗），
+`crypto_rss_auto_window` 打开时要求输入 `CONFIRM AUTO-WINDOW`（与 `enforce_risk` 同款二次确认）。
+`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd` / `slippage_guard_*`
+仍是 API-only（进阶阈值，记在 G-17）。
 
 ### 5.6 明确不做的
 

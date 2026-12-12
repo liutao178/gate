@@ -415,7 +415,8 @@ class NewsIntelRuntime:
         """
         if not bool(cfg.get("crypto_rss_enabled", True)):
             return
-        interval = float(cfg.get("crypto_poll_sec") or 180)
+        _poll = cfg.get("crypto_poll_sec")
+        interval = 180.0 if _poll is None else float(_poll)
         if self._last_crypto_poll and (now.timestamp() - self._last_crypto_poll) < interval:
             return
         self._last_crypto_poll = now.timestamp()
@@ -433,7 +434,10 @@ class NewsIntelRuntime:
             return
 
         auto_window = bool(cfg.get("crypto_rss_auto_window", False))
-        max_age_h = float(cfg.get("crypto_rss_max_age_hours") or 6)
+        # Explicit None check, not `or 6`: a stored 0 is a real value (the schema rejects it now, but
+        # a hand-edited ni_settings row must not silently become 6 hours).
+        _max_age = cfg.get("crypto_rss_max_age_hours")
+        max_age_h = 6.0 if _max_age is None else float(_max_age)
         newest_first: dict[str, list[Any]] = {}
         for name, item in items:
             newest_first.setdefault(name, []).append(item)

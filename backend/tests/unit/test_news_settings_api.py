@@ -50,12 +50,29 @@ NEW_KEYS = (
     "crypto_rss_max_age_hours",
 )
 
+# DELIBERATELY not writable: cadence / algorithm parameters. They are excluded because a runtime PUT
+# could hammer an upstream (calendar_poll_min drives the federalreserve.gov FOMC fetch) or corrupt a
+# running window's math. Changing them is a code/deploy decision, not an operator one.
+READ_ONLY_BY_DESIGN = {
+    "calendar_poll_min",
+    "confirm_poll_min",
+    "lease_ttl_sec",
+    "lease_heartbeat_sec",
+    "tick_sec",
+    "atr_period",
+    "atr_timeframe",
+}
 
-def test_every_new_key_is_declared_on_the_request_model():
-    """Mirror of the rule: anything DEFAULTS knows and GET returns must be settable."""
-    declared = set(SettingsIn.model_fields)
-    missing = [k for k in NEW_KEYS if k not in declared]
-    assert not missing, f"PUT would silently drop {missing}"
+
+def test_every_default_key_is_settable_or_explicitly_read_only():
+    """The rule is the whole set, not a whitelist of the keys added today.
+
+    `save_settings` drops anything outside DEFAULTS and Pydantic drops anything undeclared, so a key
+    that DEFAULTS exposes but SettingsIn forgets is a silent no-op PUT that GET keeps displaying.
+    This check is set-based so the *next* adapter's parameters are covered automatically.
+    """
+    missing = set(DEFAULTS) - set(SettingsIn.model_fields) - READ_ONLY_BY_DESIGN
+    assert not missing, f"PUT would silently drop {sorted(missing)}"
 
 
 @pytest.mark.parametrize("key", NEW_KEYS)
@@ -96,5 +113,26 @@ async def test_partial_put_does_not_reset_the_other_keys(session):
 def test_poll_interval_has_a_floor():
     with pytest.raises(ValidationError):
         SettingsIn(crypto_poll_sec=1)
+    # 0 would mean "drop everything"; None is the way to ask for the default.
     with pytest.raises(ValidationError):
         SettingsIn(crypto_rss_max_age_hours=-1)
+    with pytest.raises(ValidationError):
+        SettingsIn(crypto_rss_max_age_hours=0)
+
+
+async def test_operational_knobs_are_settable(session):
+    await _put(
+        session,
+        block_entries_min_severity="B",
+        stale_after_hours=2.5,
+        etf_outflow_alert_usd=123456.0,
+        slippage_guard_before_sec=10,
+        slippage_guard_after_sec=20,
+    )
+
+    after = await _get(session)
+    assert after["block_entries_min_severity"] == "B"
+    assert after["stale_after_hours"] == 2.5
+    assert after["etf_outflow_alert_usd"] == 123456.0
+    assert after["slippage_guard_before_sec"] == 10
+    assert after["slippage_guard_after_sec"] == 20

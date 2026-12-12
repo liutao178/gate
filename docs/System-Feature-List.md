@@ -579,6 +579,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 - ✅ 外部数据源全部 `trust_env=False`：系统代理或畸形 `NO_PROXY`（如 `[::1]`）曾让所有源静默拿不到数据。
 - ✅ 宏观发布日历：ForexFactory 周历 JSON（`adapters/economic_calendar.py`），只取 USD + High/Medium + 发布家族白名单，见 `docs/NewsIntel-v1.3.md`。
 - ✅ crypto 快讯：Cointelegraph RSS（`adapters/crypto_rss.py`）每 `crypto_poll_sec`(180s) 拉取 → 复用 `classify_headline` → 默认写 `ni_news_items` 并置 `review_status=pending`（P2 提醒），**不自动开窗**；要自动处置需显式开 `crypto_rss_auto_window`（实测整批 9/30 条被判 A，其中 8 条是 quantum 主题）。
+- ✅ 数据源开关已进设置抽屉（消息情报设置 → 宏观发布日历 / crypto 快讯 / 轮询间隔 / 最大时效 / 自动进窗），`crypto_rss_auto_window` 打开需输入 `CONFIRM AUTO-WINDOW` 二次确认（与 `enforce_risk` 同款）。
 - ✅ FedWatch 探针已移除：CME 的 Akamai 边缘按**出口 IP** 封禁爬虫（响应体写明 "This IP address is blocked due to suspected web scraping activity"，换 UA 同样 403），且该探针每 15 分钟请求一次却从不产出概率，等于自己把 IP 送上名单。要 FedWatch 数据请走 CME DataMine / 付费 API 或人工录入。
 
 ### 15.7 NewsIntel 设置（`PUT /api/news/settings`）
@@ -680,7 +681,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | **流水审计** `/logs` | 五 Tab：委托与成交、**仓位记录**（含开仓/平仓价、已实现盈亏、平仓原因、执行模式，`UNKNOWN_LEGACY` 表示历史行无原因）、AI 研判与风控审计（含决策快照）、对账记录、告警；各取最近 50 条 |
 | **系统设置** `/settings` | 八张卡：① 交易模式与行情源（CONFIRM LIVE）② 全局硬风控红线 ③ **强平距离防护** ④ AI 调用预算 ⑤ Gate 写入限流与优先级 ⑥ AI 供应商与 Gate 连接（含测试按钮）⑦ 告警配置 ⑧ 条件单 auto_size Testnet 核对 |
 
-前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 部分参数、审计分页/筛选/导出（G-17）。
+前端未覆盖：RSI/网格/自定义规则参数编辑器、NewsIntel 少数进阶阈值（`block_entries_min_severity` / `stale_after_hours` / `etf_outflow_alert_usd` / `slippage_guard_*`，仅 API）、审计分页/筛选/导出（G-17）。
 
 **代码 → 中文展示**：表格里的状态类字段统一走 `src/utils/labels.ts`（`final_action`、`signal_direction`、`status`、`side`、`close_reason`、`exec_channel`、`time_in_force`、`trigger`、`event_key`、`position_mode`、`pos_margin_mode`、策略类型/回测来源、新闻等级/影响范围），中文为主文、原代码放在 `title` 悬浮提示里；**未收录的代码原样返回**（新增枚举先让它出现，再决定怎么翻译）。执行模式故意保留英文（如“模拟（DRY_RUN）”），避免模拟/实盘看混。事件流也用同一套映射，不再维护第二份表。
 

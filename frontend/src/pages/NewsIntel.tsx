@@ -119,6 +119,15 @@ export default function NewsIntelPage() {
       const ok = window.confirm(`确认将 reduce_ratio 改为 ${vals.reduce_ratio}？`);
       if (!ok) return;
     }
+    if (vals.crypto_rss_auto_window === true && prev.crypto_rss_auto_window !== true) {
+      const typed = window.prompt(
+        '开启后每条 A/B 级快讯都会自动开 COOLDOWN（实测一批 30 条里 9 条判 A），可能连续数小时禁开仓。输入 "CONFIRM AUTO-WINDOW" 确认：',
+      );
+      if (typed !== "CONFIRM AUTO-WINDOW") {
+        message.warning("已取消：未保存 crypto_rss_auto_window");
+        return;
+      }
+    }
     await putNewsSettings(vals);
     message.success("已保存");
     load();
@@ -401,6 +410,36 @@ export default function NewsIntelPage() {
                 </Form.Item>
                 <Form.Item name="news_poll_sec" label="RSS 轮询间隔(秒)">
                   <InputNumber min={60} style={{ width: "100%" }} />
+                </Form.Item>
+                <Form.Item
+                  name="ff_calendar_enabled"
+                  label="宏观发布日历（ForexFactory）"
+                  valuePropName="checked"
+                  tooltip="USD 的 CPI/NFP/PCE/GDP/Retail Sales/Claims，High→A 级建窗、Medium→B 级只压杠杆。每 4 小时最多拉一次。"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  name="crypto_rss_enabled"
+                  label="crypto 快讯 RSS（Cointelegraph）"
+                  valuePropName="checked"
+                  tooltip="只入库 + 进复核队列，默认不会自动进窗。"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item name="crypto_poll_sec" label="快讯轮询间隔(秒)">
+                  <InputNumber min={60} style={{ width: "100%" }} />
+                </Form.Item>
+                <Form.Item name="crypto_rss_max_age_hours" label="快讯最大时效(小时)">
+                  <InputNumber min={0.5} step={0.5} style={{ width: "100%" }} />
+                </Form.Item>
+                <Form.Item
+                  name="crypto_rss_auto_window"
+                  label="快讯命中自动进窗（危险）"
+                  valuePropName="checked"
+                  tooltip="开启后每条 A/B 级快讯自动开 COOLDOWN。实测一批 30 条里 9 条被判 A（多为 quantum 主题），可能连续数小时禁开仓。"
+                >
+                  <Switch />
                 </Form.Item>
                 <Form.Item name="enforce_risk" label="强制风控" valuePropName="checked">
                   <Switch />
