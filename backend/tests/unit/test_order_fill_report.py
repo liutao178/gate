@@ -49,3 +49,28 @@ def test_open_gtc_order_is_not_finished():
 def test_missing_payload_falls_back_to_requested():
     r = parse(None, Decimal("5"))
     assert r["filled"] == Decimal("5") and r["finished"] is False
+
+
+# --- Real Testnet payloads captured by scripts/testnet_partial_fill_probe.py (2026-12-12) ---------
+# A reduce-only SELL LIMIT IOC priced at the best bid, sized above that level:
+#   {"status": "finished", "finish_as": "ioc", "size": -20, "left": -10, "fill_price": "47531.1"}
+#   -> 20 asked, 10 executed, 10 left. Note `left` is SIGNED too.
+
+
+def test_real_partial_ioc_payload_from_probe():
+    r = parse(
+        {"status": "finished", "finish_as": "ioc", "size": -20, "left": -10, "fill_price": "47531.1"},
+        Decimal("20"),
+    )
+    assert r["filled"] == Decimal("10")
+    assert r["left"] == Decimal("10")
+    assert r["ioc_short_fill"] is True
+    assert r["fully_filled"] is False
+
+
+def test_real_zero_fill_ioc_payload_from_probe():
+    # Unreachable limit price: the whole size comes back untouched.
+    r = parse({"status": "finished", "finish_as": "ioc", "size": -190, "left": -190}, Decimal("190"))
+    assert r["filled"] == Decimal("0")
+    assert r["left"] == Decimal("190")
+    assert r["ioc_short_fill"] is True

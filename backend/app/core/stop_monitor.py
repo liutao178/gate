@@ -5,7 +5,7 @@ import logging
 import time
 import uuid
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from app.core.gate_client import gate_client
 from app.core.shared_bus import MarketEvent, bus
@@ -43,39 +43,44 @@ class StopMonitor:
     async def _rest_poll(self) -> None:
         while self._running:
             try:
-                async with SessionLocal() as session:
-                    settings = await get_system_settings(session)
-                    symbols = {s.symbol for s in bus.hard_stops.values()}
-                    if not symbols:
-                        await asyncio.sleep(1.0)
-                        continue
-                    if settings.execution_mode == "DRY_RUN" or settings.mock_market:
-                        # Use bus marks as REST stand-in
-                        for sym in symbols:
-                            if sym in bus.latest_marks:
-                                self._rest_marks[sym] = bus.latest_marks[sym]
-                    else:
-                        for sym in symbols:
-                            try:
-                                # Last known price first; the exchange ticker is only
-                                # consulted when nothing local exists (avoids a request per tick).
-                                px = bus.latest_marks.get(sym) or bus.latest_prices.get(sym)
-                                # Prefer ticker via public contracts last if available
-                                if px is not None:
-                                    self._rest_marks[sym] = Decimal(str(px))
-                                # Try positions mark
-                                positions = await gate_client.get_positions(settings)
-                                for p in positions:
-                                    if p.get("symbol") == sym and p.get("raw"):
-                                        raw = p["raw"]
-                                        mark = raw.get("mark_price") or raw.get("last_close")
-                                        if mark:
-                                            self._rest_marks[sym] = Decimal(str(mark))
-                            except Exception as exc:  # noqa: BLE001
-                                logger.debug("stop rest poll %s: %s", sym, exc)
+                await self._poll_marks_once()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("stop_monitor rest error: %s", exc)
             await asyncio.sleep(1.0)
+
+    async def _poll_marks_once(self) -> None:
+        """One REST mark refresh for every symbol that has a hard stop.
+
+        `get_positions()` returns every contract at once, so it is fetched ONCE per pass: the old
+        code called it inside the per-symbol loop, i.e. one signed request per symbol per second.
+        """
+        async with SessionLocal() as session:
+            settings = await get_system_settings(session)
+            symbols = {s.symbol for s in bus.hard_stops.values()}
+            if not symbols:
+                return
+            if settings.execution_mode == "DRY_RUN" or settings.mock_market:
+                # Use bus marks as REST stand-in
+                for sym in symbols:
+                    if sym in bus.latest_marks:
+                        self._rest_marks[sym] = bus.latest_marks[sym]
+                return
+            positions: list[dict[str, Any]] = []
+            try:
+                positions = await gate_client.get_positions(settings)
+            except Exception as exc:  # noqa: BLE001 - the bus mark below still gives a floor
+                logger.debug("stop rest poll positions: %s", exc)
+            for sym in symbols:
+                # Last known price first; the exchange mark is only consulted when it is available.
+                px = bus.latest_marks.get(sym) or bus.latest_prices.get(sym)
+                if px is not None:
+                    self._rest_marks[sym] = Decimal(str(px))
+                for p in positions:
+                    if p.get("symbol") == sym and p.get("raw"):
+                        raw = p["raw"]
+                        mark = raw.get("mark_price") or raw.get("last_close")
+                        if mark:
+                            self._rest_marks[sym] = Decimal(str(mark))
 
     def _conservative_mark(self, symbol: str, side: str) -> Optional[Decimal]:
         candidates: list[Decimal] = []

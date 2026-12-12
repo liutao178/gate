@@ -40,11 +40,17 @@ ZERO = Decimal("0")
 ONE = Decimal("1")
 
 LEVEL_ORDER = {"NORMAL": 0, "WATCH": 1, "WARN": 2, "CRITICAL": 3, "FLATTEN": 4}
+# Alert only when the exchange's effective maintenance rate exceeds the configured assumption by this
+# factor: 0.475% observed vs 0.5% assumed is normal (fees are already inside `maintenance_margin`),
+# while a tier crossing (BTC tier 3 = 0.575%) clears 1.1x.
+RATE_ASSUMED_TOLERANCE = Decimal("1.1")
 FAR = "FAR"  # liq_price == 0: no liquidation price within reach (Gate semantics for cross)
 UNKNOWN = "UNKNOWN"  # liq_price missing / unparsable
 OK = "OK"
 
 _last_action_ts: float = 0.0
+# One-shot: the "auto-reduce is off" notice should fire once per process, not every 5 seconds.
+_auto_reduce_off_alerted: bool = False
 
 
 def _d(v: Any) -> Optional[Decimal]:
@@ -130,6 +136,38 @@ def thresholds(settings: Any) -> dict[str, Decimal]:
         "flatten": g("liq_flatten_distance_pct", "0.015"),
         "target": g("liq_target_distance_pct", "0.06"),
     }
+
+
+def observed_rate(positions: list[LiqPos]) -> Optional[Decimal]:
+    """Highest effective maintenance rate across positions (tier-weighted: mm / (qty * mark))."""
+    rates = [r for r in (p.rate for p in positions) if r is not None]
+    return max(rates) if rates else None
+
+
+def rate_assumption_low(
+    positions: list[LiqPos], assumed: Optional[Decimal]
+) -> Optional[tuple[LiqPos, Decimal]]:
+    """The position whose real maintenance rate makes the OPEN-side assumption optimistic.
+
+    `liq_maintenance_rate_assumed` defaults to 0.5% and is a static number, so it does not follow
+    Gate's risk-limit tiers (docs §23.5: BTC tier 1 to 100万 USDT, tier 3 = 0.5%, tier 7 = 1.0%).
+    Below the real rate, `RiskGuard`'s `projected_room` over-states the distance to liquidation and
+    lets an open through closer to liquidation than configured.
+
+    The monitoring path does not depend on this number (it reads the exchange's `liq_price` and
+    `maintenance_margin`) and `plan_cut` recomputes `r` every round — so this is a config heads-up.
+    """
+    if assumed is None or assumed <= 0:
+        return None
+    limit = assumed * RATE_ASSUMED_TOLERANCE
+    worst: Optional[tuple[LiqPos, Decimal]] = None
+    for p in positions:
+        r = p.rate
+        if r is None or r <= limit:
+            continue
+        if worst is None or r > worst[1]:
+            worst = (p, r)
+    return worst
 
 
 def level_for_room(room: Optional[Decimal], th: dict[str, Decimal]) -> str:
@@ -290,6 +328,16 @@ def plan_cut(
     return cut, False
 
 
+def auto_reduce_enabled(settings: Any) -> bool:
+    """Opt-out switch for automatic liquidation-distance reduction.
+
+    Ships ON (docs/Gate-v1.0.10-行情可靠性.md §2.5): seeing a CRITICAL/FLATTEN alert and taking no
+    action is the worse failure mode. Off = `LIQ_ACTION_PENDING` P0 only, no orders.
+    The getattr fallback mirrors the product default for settings objects that predate the column.
+    """
+    return bool(getattr(settings, "margin_auto_reduce", True))
+
+
 async def _load(settings: Any) -> tuple[list[LiqPos], dict[str, dict[str, Any]]]:
     rows = await gate_client.get_positions(settings)
     mults: dict[str, Decimal] = {}
@@ -304,16 +352,70 @@ async def _load(settings: Any) -> tuple[list[LiqPos], dict[str, dict[str, Any]]]
 
 
 async def evaluate(session: Any, settings: Any, acct: Optional[dict] = None) -> dict[str, Any]:
-    """One monitoring pass: compute the level, publish it on the bus, alert, and (opt-in) act. Caller commits."""
-    global _last_action_ts
+    """One monitoring pass: compute the level, publish it on the bus, alert, and (unless opted out) act.
+
+    Caller commits.
+    """
+    global _last_action_ts, _auto_reduce_off_alerted
+    auto_reduce = auto_reduce_enabled(settings)
+    bus.margin_auto_reduce = auto_reduce
     if settings.execution_mode == "DRY_RUN":
         bus.liq_level, bus.liq_min_room, bus.liq_positions = "NORMAL", None, {}
         return {"level": "NORMAL", "min_room": None, "action": None}
+
+    if not auto_reduce and not _auto_reduce_off_alerted:
+        # Default is ON, so reaching here means someone turned protection off on purpose.
+        # Say it once, out loud: otherwise the only symptom is "a P0 told me to reduce and nothing happened".
+        _auto_reduce_off_alerted = True
+        await notifier.emit(
+            event_key="LIQ_AUTO_REDUCE_OFF",
+            level="P1",
+            title="强平自动处置已关闭",
+            message=(
+                "距强平进入 CRITICAL/FLATTEN 时只会发 P0 告警 LIQ_ACTION_PENDING，不会减仓或平仓。"
+                "如需自动保护，请在“系统设置 → 强平距离防护”里打开“强平风险自动处置”"
+            ),
+            dedupe_key="liq-auto-reduce-off",
+        )
 
     acct = acct or await gate_client.get_account(settings)
     total = acct.get("total")
     positions, _ = await _load(settings)
     th = thresholds(settings)
+
+    # Config sanity: the pre-open `projected_room` assumes a static maintenance rate, the exchange
+    # charges a tiered one. Say so once when the real rate has climbed above the assumption.
+    assumed = _d(getattr(settings, "liq_maintenance_rate_assumed", None)) or Decimal("0.005")
+    observed = observed_rate(positions)
+    bus.liq_rate_assumed = float(assumed)
+    bus.liq_rate_observed = float(observed) if observed is not None else None
+    low = rate_assumption_low(positions, assumed)
+    if low is not None:
+        worst_pos, worst_rate = low
+        log.warning(
+            "liq maintenance rate assumption low: %s r_eff=%s > assumed=%s",
+            worst_pos.symbol,
+            worst_rate,
+            assumed,
+        )
+        await notifier.emit(
+            event_key="LIQ_RATE_ASSUMED_LOW",
+            level="P2",
+            title="维持保证金率假设偏低",
+            message=(
+                f"{worst_pos.symbol} 交易所实际 r_eff {float(worst_rate) * 100:.3f}% 已高于假设 "
+                f"{float(assumed) * 100:.3f}%（名义价值 {float(worst_pos.notional):,.0f} USDT，可能已跳档）。"
+                f"开仓前的强平距离估算会偏乐观，请把 liq_maintenance_rate_assumed 调到 "
+                f"≥{float(worst_rate) * 100:.3f}%"
+            ),
+            dedupe_key="liq-rate-assumed",
+            payload={
+                "symbol": worst_pos.symbol,
+                "observed_rate": str(worst_rate),
+                "assumed_rate": str(assumed),
+                "notional": str(worst_pos.notional),
+            },
+        )
 
     statuses = [room_status(p) for p in positions]
     rooms = [r for st, r in statuses if st == OK and r is not None]
@@ -388,7 +490,7 @@ async def evaluate(session: Any, settings: Any, acct: Optional[dict] = None) -> 
     }
     result["plan"] = plan
 
-    if not getattr(settings, "margin_auto_reduce", False):
+    if not auto_reduce_enabled(settings):
         await notifier.emit(
             event_key="LIQ_ACTION_PENDING",
             level="P0",

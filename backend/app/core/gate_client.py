@@ -523,6 +523,26 @@ class GateClient:
         )
         return list(rows or [])
 
+    async def list_finished_orders(
+        self, settings: SystemSetting, symbol: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Recently finished (filled/cancelled) orders for one contract, newest first.
+
+        Used by the reconciler to decide whether an `UNKNOWN` intent actually reached Gate (e.g. it
+        filled while the process was down) — `list_open_orders` cannot see those. A lookup failure
+        must leave the intent blocking, so exceptions propagate to the caller.
+        """
+        if settings.execution_mode == "DRY_RUN":
+            return []
+        rows = await self._request(
+            settings,
+            "GET",
+            f"/futures/{self.SETTLE}/orders",
+            query={"status": "finished", "contract": symbol, "limit": int(limit)},
+            auth=True,
+        )
+        return [r for r in (rows or []) if isinstance(r, dict)]
+
     async def get_funding(self, settings: SystemSetting, symbol: str) -> dict[str, Any]:
         now = time.time()
         cached = self._funding_cache.get(symbol)
@@ -555,6 +575,57 @@ class GateClient:
         }
         self._funding_cache[symbol] = data
         return data
+
+    async def get_candlesticks(
+        self,
+        settings: SystemSetting,
+        symbol: str,
+        timeframe: str,
+        *,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Public REST candles, normalised to bus kline dicts and sorted oldest -> newest.
+
+        Used to seed `bus.klines` at boot: the WS candlestick channel only pushes the bars that
+        form while it is connected, so a restart otherwise waits for 40 bars (15m = 10 hours)
+        before any strategy fires.
+
+        `mock_market` returns [] on purpose — a simulated market must never be seeded with real
+        exchange bars, or the mock price series would jump onto the real one mid-chart.
+        """
+        if settings.mock_market:
+            return []
+        rows = await self._request(
+            settings,
+            "GET",
+            f"/futures/{self.SETTLE}/candlesticks",
+            query={"contract": symbol, "interval": timeframe, "limit": int(limit)},
+            auth=False,
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                ts = int(row.get("t"))
+                open_px, high, low, close = (float(row.get(k)) for k in ("o", "h", "l", "c"))
+            except (TypeError, ValueError):
+                continue
+            # A bar with a non-positive price is not a bar (Gate uses those for empty periods)
+            if ts <= 0 or min(open_px, high, low, close) <= 0:
+                continue
+            out.append(
+                {
+                    "ts": ts,
+                    "open": open_px,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume": float(row.get("v") or 0),
+                }
+            )
+        out.sort(key=lambda bar: bar["ts"])
+        return out
 
     async def get_market_meta(self, symbol: str, settings: SystemSetting | None = None) -> dict[str, Any]:
         if settings is None or settings.execution_mode == "DRY_RUN":

@@ -239,7 +239,9 @@ class SystemSetting(Base):
     max_exposure_multiple: Mapped[Decimal] = mapped_column(Numeric(18, 8), default=Decimal("3"))
     ai_timeout_ms: Mapped[int] = mapped_column(Integer, default=8000)
     auto_flatten_on_drift: Mapped[bool] = mapped_column(Boolean, default=False)
-    margin_auto_reduce: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Automatic liquidation-distance reduction SHIPS ON (docs/Gate-v1.0.10-行情可靠性.md §2.5): the
+    # alternative — seeing a CRITICAL alert and doing nothing — is the worse failure. Opt out per install.
+    margin_auto_reduce: Mapped[bool] = mapped_column(Boolean, default=True)
     # margin_reduce_ratio = max fraction of a cross position cut per liq-guard step (docs §23.8 liq_reduce_max_step_pct)
     margin_reduce_ratio: Mapped[Decimal] = mapped_column(Numeric(18, 8), default=Decimal("0.5"))
     # Liquidation-distance guard (docs/Gate-v1.0.9-防爆仓专项.md §23.3 / §23.8); room = |mark - liq| / mark

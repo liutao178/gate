@@ -110,6 +110,39 @@ function Shell() {
       ? overview?.mt5_status || overview?.gate_status || ready?.mt5?.status || "UNVERIFIED"
       : overview?.gate_status || ready?.gate?.status || "UNVERIFIED";
 
+  // K-line warm-up: show why a running strategy is not firing yet, instead of silence.
+  // `kline_progress` is {symbol:timeframe: {bars, needed, eta_min}} for RUNNING strategies.
+  const klineProgress: Record<string, { bars?: number; needed?: number; eta_min?: number }> =
+    overview?.channels?.kline_progress || {};
+  const warmups = Object.entries(klineProgress)
+    .filter(([, v]) => Number(v?.bars ?? 0) < Number(v?.needed ?? 40))
+    .sort((a, b) => Number(b[1]?.eta_min ?? 0) - Number(a[1]?.eta_min ?? 0));
+  // Feed health, spelled out: "Gate WS" used to be shown even after the feed had fallen back to
+  // REST polling or gone stale, which hid the degradation entirely.
+  const source = String(overview?.channels?.market_source || (overview?.mock_market ? "mock" : ""));
+  const sourceLabels: Record<string, [string, string]> = {
+    mock: ["Mock", "default"],
+    "gate-ws": ["Gate WS", "default"],
+    "gate-rest": ["REST 兑底 · 禁开仓", "warning"],
+    "gate-ws-stale": ["WS 无数据 · 禁开仓", "error"],
+    "gate-rest-stale": ["行情过期 · 禁开仓", "error"],
+    "gate-ws-error": ["WS 不可用 · 禁开仓", "error"],
+    "gate-ws-reconnect": ["WS 重连中", "warning"],
+  };
+  const [marketSourceLabel, marketSourceColor] = sourceLabels[source] || [
+    overview?.mock_market ? "Mock" : "Gate WS",
+    "default",
+  ];
+  // `liq_maintenance_rate_assumed` is a static config while Gate charges a tiered rate. When the
+  // exchange's real rate overtakes it, pre-open liquidation-distance estimates get optimistic.
+  const rateAssumed = Number(overview?.channels?.liq_rate_assumed ?? 0);
+  const rateObserved = Number(overview?.channels?.liq_rate_observed ?? 0);
+  const rateAssumedLow = rateAssumed > 0 && rateObserved > rateAssumed * 1.1;
+  // Ships ON (docs/Gate-v1.0.10 §2.5); off means CRITICAL/FLATTEN only raise a P0 alert.
+  const autoReduce = Boolean(overview?.channels?.margin_auto_reduce);
+  const backfill = overview?.channels?.kline_backfill || {};
+  const backfillFailed = Array.isArray(backfill?.failed) ? backfill.failed.length : 0;
+
   const menuItems = [
     { key: "dashboard", icon: <DashboardOutlined />, label: "交易总览" },
     { key: "strategies", icon: <StockOutlined />, label: "策略管理" },
@@ -166,7 +199,19 @@ function Shell() {
             <Tag color="geekblue">{overview?.execution_mode || "DRY_RUN"}</Tag>
             {venue === "gate" ? (
               <>
-                <Tag>{overview?.mock_market ? "行情: Mock" : "行情: Gate WS"}</Tag>
+                <Tag color={marketSourceColor}>行情: {marketSourceLabel}</Tag>
+                {warmups.length > 0 && (
+                  <Tag color={backfillFailed ? "error" : "processing"}>
+                    预热 {
+                      warmups[0][0]
+                    }{" "}
+                    {Number(warmups[0][1]?.bars ?? 0)}/{Number(warmups[0][1]?.needed ?? 40)}
+                    {Number(warmups[0][1]?.eta_min ?? 0) > 0
+                      ? ` · 约 ${Math.round(Number(warmups[0][1]?.eta_min) / 60)}h`
+                      : ""}
+                    {warmups.length > 1 ? ` +${warmups.length - 1}` : ""}
+                  </Tag>
+                )}
                 <Tag color={overview?.channels?.feed_alive ? "success" : "warning"}>
                   Feed:{" "}
                   {overview?.mock_market
@@ -186,6 +231,9 @@ function Shell() {
                 <Tag>
                   私有WS: {overview?.channels?.private_ws_status || ready?.channels?.private_ws_status || "-"}
                 </Tag>
+                {overview?.liq_level && (
+                  <Tag color={autoReduce ? "success" : "warning"}>自动处置: {autoReduce ? "开" : "关"}</Tag>
+                )}
                 {overview?.liq_level && overview.liq_level !== "NORMAL" && (
                   <Tag
                     color={
@@ -199,6 +247,11 @@ function Shell() {
                   </Tag>
                 )}
                 {overview?.ai_budget?.circuit_open && <Tag color="orange">AI 熔断</Tag>}
+                {rateAssumedLow && (
+                  <Tag color="orange">
+                    r 假设偏低 {(rateObserved * 100).toFixed(3)}%&gt;{(rateAssumed * 100).toFixed(3)}%
+                  </Tag>
+                )}
                 {overview?.ai_budget?.exhausted && <Tag color="red">AI 预算耗尽，新开仓已暂停</Tag>}
                 <Tag color={newsColor}>
                   News: {newsPhase}

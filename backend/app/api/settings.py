@@ -73,7 +73,7 @@ def settings_to_out(row) -> SettingsOut:
         max_exposure_multiple=getattr(row, "max_exposure_multiple", None) or 3,
         ai_timeout_ms=getattr(row, "ai_timeout_ms", None) or 8000,
         auto_flatten_on_drift=bool(getattr(row, "auto_flatten_on_drift", False)),
-        margin_auto_reduce=bool(getattr(row, "margin_auto_reduce", False)),
+        margin_auto_reduce=bool(getattr(row, "margin_auto_reduce", True)),
         margin_reduce_ratio=row.margin_reduce_ratio or Decimal("0.5"),
         liq_watch_distance_pct=getattr(row, "liq_watch_distance_pct", None) or Decimal("0.10"),
         liq_warn_distance_pct=getattr(row, "liq_warn_distance_pct", None) or Decimal("0.05"),

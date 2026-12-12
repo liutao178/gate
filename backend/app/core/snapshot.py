@@ -246,6 +246,19 @@ def status_signature() -> tuple[Any, ...]:
         bus.ai_budget_exhausted,
         bus.ai_circuit_open,
         bus.open_blocked_stale_market,
+        bus.market_source,
+        # Warm-up flips and backfill completion are status changes an operator waits for:
+        # without them the dashboard would show "预热中" until the next 5s frame at best.
+        tuple(
+            sorted(
+                (key, int(info.get("bars") or 0) >= int(info.get("needed") or 1))
+                for key, info in bus.kline_progress.items()
+            )
+        ),
+        bool(bus.kline_backfill.get("done")),
+        # Basis points, so a risk-limit tier crossing pushes a frame but tick noise does not.
+        int((bus.liq_rate_observed or 0) * 10000),
+        bus.margin_auto_reduce,
         bus.news_intel.get("phase"),
         bus.news_intel.get("window_id"),
         bus.news_intel.get("lease_expired"),

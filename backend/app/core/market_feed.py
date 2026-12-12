@@ -24,11 +24,38 @@ TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 DEFAULT_SYMBOLS = ["BTC_USDT", "ETH_USDT", "SOL_USDT"]
 TF_TO_GATE = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h"}
 
+# A strategy needs this many bars before `_evaluate_strategies` will run it (indicators need ~40).
+NEEDED_BARS = 40
+# REST history pulled per symbol/timeframe at boot. 300 bars = 3 days of 15m, 5 days of 5m, 50 of 4h:
+# enough for EMA50 plus the gap a multi-hour outage leaves behind.
+BACKFILL_BARS = 300
+BACKFILL_TFS = ("5m", "15m", "1h", "4h")
+BACKFILL_RETRY_DELAYS = (5, 20, 60, 180, 600)
+# WS silence (or no first message since connect) that counts as a dead feed.
+WS_SILENT_SECONDS = 30.0
+# Minimum spacing between WS restart attempts (the old loop respawned the task every 0.5s).
+WS_RETRY_SECONDS = 60.0
+# REST fallback poll spacing. One quote per second is enough for stops and staleness, and it keeps
+# a multi-hour outage at ~3 req/s instead of 6.
+REST_TICK_MIN_INTERVAL = 1.0
+
+
+def _positive_decimal(value: Any) -> Optional[Decimal]:
+    """Parse a price-like field; anything missing/zero/garbage becomes None."""
+    try:
+        if value in (None, "", 0, "0"):
+            return None
+        parsed = Decimal(str(value))
+    except Exception:  # noqa: BLE001
+        return None
+    return parsed if parsed > 0 else None
+
 
 class MarketFeed:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
         self._ws_task: Optional[asyncio.Task] = None
+        self._backfill_task: Optional[asyncio.Task] = None
         self._running = False
         self._rng = random.Random(42)
         self._prices = {
@@ -43,6 +70,17 @@ class MarketFeed:
         self._rest_fallback = False
         self._conn = None
         self._stale_alerted = False
+        # Last time a REAL price arrived, from WS or REST. Drives staleness: the old code only
+        # watched WS timestamps, so a frozen REST fallback still looked live in some paths.
+        self._last_price_ok_ms = 0
+        self._ws_started_at = 0.0
+        self._ws_next_attempt_ts = 0.0
+        self._ws_error: Optional[str] = None
+        # Boot history backfill: runs once, then again on demand to fill a WS gap.
+        self._backfill_done = False
+        self._gap_fill_requested = False
+        self._backfill_alerted = False
+        self._last_rest_tick = 0.0
 
     # How many past bars to synthesise per symbol/timeframe in mock mode.
     # Two reasons: the chart has something to draw, and `_evaluate_strategies`
@@ -92,16 +130,23 @@ class MarketFeed:
         if self._task and not self._task.done():
             return
         self._running = True
+        if self._backfill_task is None or self._backfill_task.done():
+            self._backfill_task = asyncio.create_task(
+                self._backfill_loop(), name="market_backfill"
+            )
         self._task = asyncio.create_task(self._run(), name="market_feed")
+
     async def stop(self) -> None:
         self._running = False
         await self._stop_ws()
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._task, self._backfill_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._backfill_task = None
 
     async def _stop_ws(self) -> None:
         self._ws_mode_active = False
@@ -130,40 +175,21 @@ class MarketFeed:
             try:
                 async with SessionLocal() as session:
                     settings = await get_system_settings(session)
-                    symbols = list(settings.allowed_symbols_json or DEFAULT_SYMBOLS)
-                    for s in DEFAULT_SYMBOLS:
-                        if s not in symbols:
-                            symbols.append(s)
+                    symbols = self._symbols_from(settings)
                     use_ws = not settings.mock_market
                     max_age = int(settings.max_market_data_age_ms or 5000)
 
                     if use_ws:
-                        if not self._ws_mode_active and not self._rest_fallback:
-                            await self._start_ws(
-                                test_net=settings.execution_mode != "LIVE",
-                                symbols=symbols[:8],
-                            )
-                        self._mark_stale_if_needed(max_age)
-                        # WS dead >30s → REST poll fallback (open blocked if still stale)
-                        now_s = time.time()
-                        if self._last_ws_msg_ms:
-                            silent = (int(now_s * 1000) - self._last_ws_msg_ms) / 1000.0
-                            if silent > 30:
-                                if not self._rest_fallback:
-                                    self._rest_fallback = True
-                                    bus.market_source = "gate-rest"
-                                    await notifier.emit(
-                                        event_key="WS_DISCONNECT",
-                                        level="P1",
-                                        title="WS 断线 >30s",
-                                        message="行情降级为 REST 轮询",
-                                        dedupe_key="ws-disconnect",
-                                    )
-                                await self._tick_rest(session, settings, symbols[:8])
-                            else:
-                                self._rest_fallback = False
-                                if not bus.market_source.startswith("gate-ws-stale"):
-                                    bus.market_source = "gate-ws"
+                        await self._ensure_ws(
+                            test_net=settings.execution_mode != "LIVE",
+                            symbols=symbols[:8],
+                        )
+                        # WS dead (or never delivered) >30s → REST poll fallback.
+                        if self._ws_silent_seconds() > WS_SILENT_SECONDS:
+                            await self._enter_degraded(settings, symbols[:8])
+                        else:
+                            await self._leave_degraded()
+                        self._refresh_market_state(max_age)
                         await self._evaluate_strategies(session)
                     else:
                         if self._ws_mode_active:
@@ -179,42 +205,216 @@ class MarketFeed:
             bus.touch_feed(latency)
             await asyncio.sleep(0.5)
 
-    def _mark_stale_if_needed(self, max_age_ms: int) -> None:
-        now = int(time.time() * 1000)
-        stale = False
-        if self._last_ws_msg_ms and now - self._last_ws_msg_ms > max_age_ms:
-            stale = True
-        for _symbol, ts in list(bus.price_ts_ms.items()):
-            if now - ts > max_age_ms:
-                stale = True
-        if stale:
-            bus.market_source = "gate-ws-stale" if not self._rest_fallback else "gate-rest-stale"
-            # Stale market only blocks NEW opens; stops keep working
-            bus.open_blocked_stale_market = True
-            if not self._stale_alerted:
-                self._stale_alerted = True
-        else:
-            bus.open_blocked_stale_market = False
-            self._stale_alerted = False
+    @staticmethod
+    def _symbols_from(settings: Any) -> list[str]:
+        symbols = list(settings.allowed_symbols_json or DEFAULT_SYMBOLS)
+        for s in DEFAULT_SYMBOLS:
+            if s not in symbols:
+                symbols.append(s)
+        return symbols
 
-    async def _tick_rest(self, session, settings, symbols: list[str]) -> None:
-        """1s-class REST fallback when WS is down."""
+    # ---- WS lifecycle + REST degradation ------------------------------------------------
+
+    async def _ensure_ws(self, *, test_net: bool, symbols: list[str]) -> None:
+        """(Re)start the WS task, at most once per `WS_RETRY_SECONDS`.
+
+        The old inline check respawned the task on every 0.5s loop iteration when `gate_ws`
+        could not be imported, so a broken install produced a restart storm instead of one alert.
+        It also refused to restart while in REST fallback, which stranded a WS task that died
+        mid-outage for as long as the process lived.
+        """
+        if self._ws_task and not self._ws_task.done():
+            return
+        now = time.time()
+        if now < self._ws_next_attempt_ts:
+            return
+        self._ws_next_attempt_ts = now + WS_RETRY_SECONDS
+        self._ws_started_at = now
+        await self._start_ws(test_net=test_net, symbols=symbols)
+
+    def _ws_silent_seconds(self, now: Optional[float] = None) -> float:
+        """Seconds since the last WS message; before the first message the clock starts at connect.
+
+        The old code wrapped this in `if self._last_ws_msg_ms:`, so a WS that connected but never
+        delivered a message (bad subscription, wrong payload shape) never entered the REST
+        fallback and never alerted — the only symptom was silently stopped strategies.
+        """
+        now = time.time() if now is None else now
+        since = self._last_ws_msg_ms / 1000.0 if self._last_ws_msg_ms else self._ws_started_at
+        return (now - since) if since else 0.0
+
+    async def _enter_degraded(self, settings, symbols: list[str]) -> None:
+        """WS is silent: switch to REST polling and say so once."""
+        if not self._rest_fallback:
+            self._rest_fallback = True
+            await notifier.emit(
+                event_key="WS_DISCONNECT",
+                level="P1",
+                title="WS 断线 >30s",
+                message="行情降级为 REST 轮询（取真实价格，但禁止开仓）",
+                dedupe_key="ws-disconnect",
+            )
+        await self._tick_rest(settings, symbols)
+
+    async def _leave_degraded(self) -> None:
+        """WS is back: re-open the gate, alert once, and fill whatever bars were missed."""
+        if not self._rest_fallback:
+            return
+        self._rest_fallback = False
+        self._ws_disconnect_since = None
+        # The outage left a hole in `bus.klines`; refetch history so the indicators do not
+        # straddle a multi-hour gap.
+        self._gap_fill_requested = True
+        await notifier.emit(
+            event_key="WS_RECOVERED",
+            level="P1",
+            title="WS 已恢复",
+            message="行情恢复 WS 推送，开仓限制解除（已补拉断线期间 K 线）",
+            dedupe_key="ws-recovered",
+        )
+
+    def _refresh_market_state(self, max_age_ms: int) -> None:
+        """Classify the feed and decide whether NEW opens are allowed.
+
+        Two separate questions, deliberately answered conservatively:
+        * is the price real and fresh?  -> `market_source`, and what stops/dashboard see
+        * may we open?                  -> also requires a live WS. Fresh REST prices keep stops
+          and the UI honest, but they do not re-open the gate (fail-closed).
+        """
+        now = int(time.time() * 1000)
+        price_fresh = bool(self._last_price_ok_ms) and now - self._last_price_ok_ms <= max_age_ms
+        if price_fresh:
+            for ts in list(bus.price_ts_ms.values()):
+                if now - ts > max_age_ms:
+                    price_fresh = False
+                    break
+        if price_fresh:
+            bus.market_source = "gate-rest" if self._rest_fallback else "gate-ws"
+        elif self._rest_fallback:
+            bus.market_source = "gate-rest-stale"
+        else:
+            bus.market_source = "gate-ws-error" if self._ws_error else "gate-ws-stale"
+        # Stale/degraded market only blocks NEW opens; stops keep working.
+        bus.open_blocked_stale_market = (not price_fresh) or self._rest_fallback
+        self._stale_alerted = not price_fresh
+
+    # ---- history backfill ----------------------------------------------------------------
+
+    async def _backfill_loop(self) -> None:
+        """Seed bar history over REST at boot, then again after a WS outage leaves a gap.
+
+        Without this a restart leaves `bus.klines` empty and no strategy fires until 40 live
+        bars accumulate: 10h at 15m, 40h at 1h, and 4h never (the WS only subscribes 5m/15m/1h).
+        """
+        attempt = 0
+        while self._running:
+            if self._backfill_done and not self._gap_fill_requested:
+                await asyncio.sleep(5.0)
+                continue
+            if attempt:
+                delay = BACKFILL_RETRY_DELAYS[min(attempt - 1, len(BACKFILL_RETRY_DELAYS) - 1)]
+                await asyncio.sleep(delay)
+            attempt += 1
+            try:
+                async with SessionLocal() as session:
+                    settings = await get_system_settings(session)
+                    done = await self._backfill_attempt(settings)
+            except Exception as exc:  # noqa: BLE001 - a failed backfill degrades to warming up live
+                logger.warning("kline backfill attempt %d crashed: %s", attempt, exc)
+                continue
+            attempt = 0 if done else attempt
+
+    async def _backfill_attempt(self, settings: Any) -> bool:
+        """One backfill pass; True when history is in place (or intentionally skipped)."""
+        if settings.mock_market:
+            self._backfill_done = True
+            self._gap_fill_requested = False
+            self._backfill_alerted = False
+            bus.kline_backfill = {"done": True, "filled": {}, "failed": [], "skipped": "mock_market"}
+            return True
+        report = await self.backfill_once(settings, self._symbols_from(settings))
+        bus.kline_backfill = {
+            "done": not report["failed"],
+            "filled": dict(report["filled"]),
+            "failed": list(report["failed"]),
+        }
+        if report["failed"]:
+            if not self._backfill_alerted:
+                self._backfill_alerted = True
+                await notifier.emit(
+                    event_key="KLINE_BACKFILL_FAILED",
+                    level="P1",
+                    title="K 线回填失败",
+                    message=(
+                        "以下周期取不到历史（策略在该周期上要等 40 根实时 K 线才触发）："
+                        + "; ".join(report["failed"][:6])
+                    ),
+                    dedupe_key="kline-backfill",
+                )
+            return False
+        self._backfill_done = True
+        self._gap_fill_requested = False
+        self._backfill_alerted = False
+        return True
+
+    async def backfill_once(self, settings: Any, symbols: list[str]) -> dict[str, Any]:
+        """One REST history pass over `symbols` x `BACKFILL_TFS`. Never raises per pair."""
+        filled: dict[str, int] = {}
+        failed: list[str] = []
+        for symbol in symbols:
+            for tf in BACKFILL_TFS:
+                key = f"{symbol}:{tf}"
+                try:
+                    bars = await gate_client.get_candlesticks(
+                        settings, symbol, tf, limit=BACKFILL_BARS
+                    )
+                except Exception as exc:  # noqa: BLE001 - one dead pair must not stop the rest
+                    failed.append(f"{key}: {exc}")
+                    continue
+                if not bars:
+                    failed.append(f"{key}: empty")
+                    continue
+                filled[key] = bus.merge_klines(key, bars)
+        if filled:
+            logger.info(
+                "kline backfill: %s",
+                ", ".join(f"{k}={n}" for k, n in filled.items()),
+            )
+        return {"filled": filled, "failed": failed}
+
+    # ---- REST fallback -------------------------------------------------------------------
+
+    async def _tick_rest(self, settings, symbols: list[str]) -> None:
+        """REST poll while WS is down — publishes the REAL price, never synthesises candles.
+
+        The previous version re-published the cached price (`bus.set_price(last, last)`), which
+        (a) froze the market while pretending it was fresh, and (b) fed flat bars into
+        `bus.klines` every 0.5s, collapsing ATR and shrinking every ATR-derived stop.
+        """
+        got = 0
+        now_mono = time.monotonic()
+        if now_mono - self._last_rest_tick < REST_TICK_MIN_INTERVAL:
+            return
+        self._last_rest_tick = now_mono
         for symbol in symbols:
             try:
                 meta = await gate_client.get_market_meta(symbol, settings=settings)
-                # Use last known or funding-adjacent public contract fields if present
-                last = bus.latest_prices.get(symbol)
-                if last is None and symbol in self._prices:
-                    last = Decimal(str(self._prices[symbol]))
-                if last is not None:
-                    bus.set_price(symbol, Decimal(str(last)), Decimal(str(last)))
-                    now = time.time()
-                    for tf, sec in TF_SECONDS.items():
-                        self._update_candle(symbol, tf, sec, float(last), now)
-                _ = meta
             except Exception as exc:  # noqa: BLE001
                 logger.debug("rest tick %s: %s", symbol, exc)
-        await self._evaluate_strategies(session)
+                continue
+            raw = meta.get("raw") or {}
+            last = _positive_decimal(raw.get("last_price") or raw.get("mark_price"))
+            mark = _positive_decimal(raw.get("mark_price")) or last
+            if last is None:
+                # DRY_RUN / stubbed meta carries no price: leave the last one in place and let
+                # staleness do its job instead of inventing a tick.
+                continue
+            bus.set_price(symbol, last, mark)
+            self._prices[symbol] = float(last)
+            self._last_price_ok_ms = int(time.time() * 1000)
+            got += 1
+        if not got:
+            logger.debug("rest fallback: no price for %s", symbols)
 
     async def _start_ws(self, *, test_net: bool, symbols: list[str]) -> None:
         await self._stop_ws()
@@ -230,8 +430,18 @@ class MarketFeed:
             from gate_ws.futures import FuturesCandlesticksChannel, FuturesTickerChannel
         except Exception as exc:  # noqa: BLE001
             logger.error("gate-ws import failed: %s", exc)
-            bus.market_source = "gate-ws-error"
+            self._ws_error = f"gate_ws import failed: {exc}"
             self._ws_mode_active = False
+            await notifier.emit(
+                event_key="WS_UNAVAILABLE",
+                level="P0",
+                title="行情 WS 不可用",
+                message=(
+                    f"{self._ws_error}；已降为 REST 轮询且禁止开仓，"
+                    f"每 {int(WS_RETRY_SECONDS)}s 重试一次"
+                ),
+                dedupe_key="ws-unavailable",
+            )
             return
 
         while self._running and self._ws_mode_active:
@@ -264,6 +474,7 @@ class MarketFeed:
                             bus.set_price(symbol, last, mark)
                             self._prices[symbol] = float(last)
                             self._last_ws_msg_ms = int(time.time() * 1000)
+                            self._last_price_ok_ms = self._last_ws_msg_ms
                             if bus.market_source.startswith("gate-ws"):
                                 bus.market_source = "gate-ws"
                             now = time.time()
@@ -302,13 +513,18 @@ class MarketFeed:
                             }
                             if candle["close"] <= 0:
                                 continue
-                            bus.append_kline(f"{symbol}:{tf}", candle)
+                            key = f"{symbol}:{tf}"
+                            bus.append_kline(key, candle)
+                            # The ticker path also maintains this bar; hand it the real volume so the
+                            # next tick does not publish a bar without one.
+                            self._apply_candle_volume(key, candle["ts"], candle["volume"])
                             bus.set_price(
                                 symbol,
                                 Decimal(str(candle["close"])),
                                 bus.latest_marks.get(symbol),
                             )
                             self._last_ws_msg_ms = int(time.time() * 1000)
+                            self._last_price_ok_ms = self._last_ws_msg_ms
                     except Exception as cb_exc:  # noqa: BLE001
                         logger.debug("candle callback error: %s", cb_exc)
 
@@ -332,12 +548,13 @@ class MarketFeed:
                             pass
 
                 bus.market_source = "gate-ws"
+                self._ws_error = None
                 await conn.run()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("gate-ws disconnected: %s; reconnecting", exc)
-                bus.market_source = "gate-ws-reconnect"
+                self._ws_error = f"gate-ws disconnected: {exc}"
                 await asyncio.sleep(2.0)
             finally:
                 self._conn = None
@@ -351,7 +568,10 @@ class MarketFeed:
             last = Decimal(str(round(px, 2)))
             bus.set_price(symbol, last, last)
             for tf, sec in TF_SECONDS.items():
-                self._update_candle(symbol, tf, sec, px, now)
+                # Mock only: there is no exchange to ask, so the simulator supplies its own volume.
+                self._update_candle(
+                    symbol, tf, sec, px, now, volume_delta=abs(self._rng.gauss(1, 0.3))
+                )
         await self._evaluate_strategies(session)
 
     async def _evaluate_strategies(self, session) -> None:
@@ -361,12 +581,24 @@ class MarketFeed:
                 select(Strategy).where(Strategy.status == "RUNNING", Strategy.archived.is_(False))
             )
         ).all()
+        progress: dict[str, dict] = {}
         for st in strategies:
             candles = bus.get_klines(st.symbol, st.timeframe)
-            if len(candles) < 40:
+            bars = len(candles)
+            sec = TF_SECONDS.get(st.timeframe, 900)
+            key = f"{st.symbol}:{st.timeframe}"
+            # Warm-up visibility: without this the only symptom of an empty buffer is
+            # "the strategy just never fires" (read by `status_snapshot()["kline_progress"]`).
+            entry = progress.get(key)
+            if entry is None or bars < entry["bars"]:
+                progress[key] = {
+                    "bars": bars,
+                    "needed": NEEDED_BARS,
+                    "eta_min": 0 if bars >= NEEDED_BARS else int((NEEDED_BARS - bars) * sec / 60),
+                }
+            if bars < NEEDED_BARS:
                 continue
             last_ts = candles[-1]["ts"]
-            sec = TF_SECONDS.get(st.timeframe, 900)
             if int(now) % sec > 2:
                 if self._rng.random() > 0.02:
                     continue
@@ -389,8 +621,19 @@ class MarketFeed:
                     ),
                     dedupe_key=dedupe,
                 )
+        bus.kline_progress = progress
 
-    def _update_candle(self, symbol: str, tf: str, sec: int, price: float, now: float) -> None:
+    def _update_candle(
+        self, symbol: str, tf: str, sec: int, price: float, now: float, *, volume_delta: float = 0.0
+    ) -> None:
+        """Extend the live bar from a tick.
+
+        Volume is NEVER invented here: a tick only carries a price, and a random number would end up
+        in the chart and in the indicator snapshot handed to the AI (docs/Gate-v1.0.10 §2.7). Real
+        volume comes from the WS candlestick channel via `_apply_candle_volume`; a ticker-only bar
+        (4h, or before the first candle arrives) keeps 0, which reads as "unknown" instead of noise.
+        `volume_delta` exists for the mock feed, which has no exchange to ask.
+        """
         bucket = int(now // sec) * sec
         key = f"{symbol}:{tf}"
         cur = self._candle_buckets.get(key)
@@ -403,13 +646,39 @@ class MarketFeed:
                 "high": price,
                 "low": price,
                 "close": price,
-                "volume": abs(self._rng.gauss(10, 3)),
+                "volume": self._carried_volume(key, bucket) + volume_delta,
             }
         else:
             cur["high"] = max(cur["high"], price)
             cur["low"] = min(cur["low"], price)
             cur["close"] = price
-            cur["volume"] += abs(self._rng.gauss(1, 0.3))
+            cur["volume"] += volume_delta
+            bus.append_kline(key, dict(cur))
+
+    def _carried_volume(self, key: str, bucket: int) -> float:
+        """Volume already known for this bar (e.g. the REST-backfilled partial bar), else 0."""
+        buf = bus.klines.get(key)
+        if not buf:
+            return 0.0
+        last = buf[-1]
+        if last.get("ts") != bucket:
+            return 0.0
+        try:
+            return float(last.get("volume") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _apply_candle_volume(self, key: str, ts: int, volume: Any) -> None:
+        """Adopt the exchange's volume for the bar the ticker path is also maintaining."""
+        try:
+            value = float(volume or 0)
+        except (TypeError, ValueError):
+            return
+        if value <= 0:
+            return
+        cur = self._candle_buckets.get(key)
+        if cur is not None and cur["ts"] == ts:
+            cur["volume"] = value
             bus.append_kline(key, dict(cur))
 
 

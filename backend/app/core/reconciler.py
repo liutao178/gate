@@ -18,6 +18,19 @@ from app.models import OrderIntent, Position, PositionStop, ReconciliationRun, S
 logger = logging.getLogger(__name__)
 
 TERMINAL_INTENT = {"FILLED", "FAILED", "CANCELED"}
+# An UNKNOWN intent blocks every open (RECONCILE_REQUIRED). Give the exchange-side truth this long to
+# show up before deciding it never landed — a fill can surface through the private WS a few seconds late.
+UNKNOWN_INTENT_RELEASE_SEC = 300
+
+
+def _order_matches_intent(order: dict[str, Any], intent: OrderIntent) -> bool:
+    """Gate order -> intent, by client order text suffix or exchange id."""
+    text = str(order.get("text") or "")
+    oid = str(order.get("id") or "")
+    if text and text.endswith(intent.client_order_id[-12:]):
+        return True
+    return bool(oid) and oid == str(intent.exchange_order_id or "")
+
 
 
 class Reconciler:
@@ -87,15 +100,7 @@ class Reconciler:
             intents = (await session.scalars(intent_q)).all()
             for intent in intents:
                 # Best-effort: if exchange has matching open order, mark ACKED; else UNKNOWN
-                matched = next(
-                    (
-                        o
-                        for o in remote_orders
-                        if str(o.get("text") or "").endswith(intent.client_order_id[-12:])
-                        or str(o.get("id") or "") == (intent.exchange_order_id or "")
-                    ),
-                    None,
-                )
+                matched = next((o for o in remote_orders if _order_matches_intent(o, intent)), None)
                 if matched:
                     intent.status = "ACKED"
                     intent.exchange_order_id = str(matched.get("id") or intent.exchange_order_id)
@@ -111,6 +116,11 @@ class Reconciler:
                     )
 
             unknown_intents = [i for i in intents if i.status == "UNKNOWN"]
+            # An UNKNOWN intent that can never be matched would block ALL opens forever. Resolve the
+            # two decidable cases here; anything ambiguous keeps the block.
+            unknown_intents = await self._release_unknown_intents(
+                session, settings, unknown_intents, remote_positions, actions
+            )
             block_open = len(unknown_intents) > 0
 
             # 2) Local vs remote positions
@@ -547,6 +557,119 @@ class Reconciler:
             )
         )
         return True
+
+    async def _release_unknown_intents(
+        self,
+        session: Any,
+        settings: Any,
+        unknown: list[OrderIntent],
+        remote_positions: list[dict[str, Any]],
+        actions: list[dict[str, Any]],
+    ) -> list[OrderIntent]:
+        """Decide the fate of intents that matched no *open* order; return the ones still blocking.
+
+        `UNKNOWN` means "we sent it, but we cannot see it in the open orders". Two very different
+        situations hide there, and only order history can tell them apart:
+
+        * the order did reach Gate and filled while we were down -> present in
+          `/orders?status=finished` -> mark FILLED/CANCELED, and let the position side adopt it;
+        * the send never landed -> nothing anywhere -> after `UNKNOWN_INTENT_RELEASE_SEC`, with the
+          symbol's local and remote positions in agreement, mark FAILED.
+
+        Everything else keeps the block (fail-closed): too recent, history unreachable, or a position
+        mismatch that could be our own fill. Without this pass an unplaceable intent blocks **every**
+        new open for the life of the database (docs/Gate-v1.0.10 §2.6).
+        """
+        if not unknown:
+            return unknown
+        history: dict[str, list[dict[str, Any]]] = {}
+        still: list[OrderIntent] = []
+        for intent in unknown:
+            created = intent.created_at or datetime.now(timezone.utc).replace(tzinfo=None)
+            age = (datetime.now(timezone.utc).replace(tzinfo=None) - created).total_seconds()
+            if age < UNKNOWN_INTENT_RELEASE_SEC:
+                still.append(intent)
+                continue
+            if intent.symbol not in history:
+                try:
+                    history[intent.symbol] = await gate_client.list_finished_orders(
+                        settings, intent.symbol
+                    )
+                except Exception as exc:  # noqa: BLE001 - no history means no decision
+                    logger.warning("finished-order lookup failed for %s: %s", intent.symbol, exc)
+                    history[intent.symbol] = []
+                    still.append(intent)
+                    continue
+            hit = next(
+                (o for o in history.get(intent.symbol, []) if _order_matches_intent(o, intent)), None
+            )
+            if hit is not None:
+                filled = abs(Decimal(str(hit.get("size") or 0))) - abs(
+                    Decimal(str(hit.get("left") or 0))
+                )
+                intent.status = "FILLED" if filled > 0 else "CANCELED"
+                intent.exchange_order_id = str(hit.get("id") or intent.exchange_order_id)
+                actions.append(
+                    {
+                        "action": "INTENT_RESOLVED_FROM_HISTORY",
+                        "client_order_id": intent.client_order_id,
+                        "status": intent.status,
+                    }
+                )
+                await notifier.emit(
+                    event_key="INTENT_RESOLVED_FROM_HISTORY",
+                    level="P1",
+                    title="未知意图已从交易所历史核实",
+                    message=f"{intent.symbol} {intent.client_order_id} 已确定为 {intent.status}"
+                    f"（交易所订单 {intent.exchange_order_id}）；持仓差异由对账接管",
+                    dedupe_key=f"intent-history:{intent.client_order_id}",
+                )
+                continue
+            if not await self._positions_agree(session, intent.symbol, remote_positions):
+                # A position we cannot account for could be this very fill: never release into that.
+                still.append(intent)
+                continue
+            intent.status = "FAILED"
+            intent.last_error = "released by reconciler: no order or fill on the exchange"
+            actions.append(
+                {"action": "INTENT_RELEASED", "client_order_id": intent.client_order_id}
+            )
+            await notifier.emit(
+                event_key="INTENT_RELEASED",
+                level="P1",
+                title="未知意图已释放（当时并未到达交易所）",
+                message=f"{intent.symbol} {intent.client_order_id} 已置 FAILED：交易所既无此单也无对应成交，"
+                f"本地与交易所持仓一致；开仓限制解除",
+                dedupe_key=f"intent-release:{intent.client_order_id}",
+            )
+        return still
+
+    async def _positions_agree(
+        self, session: Any, symbol: str, remote_positions: list[dict[str, Any]]
+    ) -> bool:
+        """True when local OPEN positions and the exchange agree for `symbol`, side by side."""
+        rows = (
+            await session.scalars(
+                select(Position).where(
+                    Position.symbol == symbol,
+                    Position.status.in_(["OPEN", "OPENING", "CLOSING", "RECONCILIATION_REQUIRED"]),
+                )
+            )
+        ).all()
+        local: dict[str, Decimal] = {}
+        for p in rows:
+            qty = abs(Decimal(str(p.quantity or 0)))
+            if qty > 0:
+                local[p.side] = local.get(p.side, Decimal("0")) + qty
+        remote: dict[str, Decimal] = {}
+        for r in remote_positions:
+            if str(r.get("symbol")) != symbol:
+                continue
+            qty = abs(Decimal(str(r.get("quantity") or 0)))
+            if qty > 0:
+                side = str(r.get("side"))
+                remote[side] = remote.get(side, Decimal("0")) + qty
+        return local == remote
 
     async def _ensure_position_stop(self, session, pos: Position) -> None:
         if pos.stop_loss_price is None:

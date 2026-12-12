@@ -120,6 +120,19 @@ class SharedStateBus:
         self.liq_min_room: Optional[float] = None
         # latest per-position view from liq_guard: {"SYMBOL:SIDE": {"liq_price", "mark", "room", "mode", "level"}}
         self.liq_positions: dict[str, dict] = {}
+        # Config sanity from liq_guard: exchange's effective maintenance rate vs the configured
+        # assumption used for pre-open projected-room. observed > assumed means the open-side
+        # estimate is optimistic (risk-limit tier crossing).
+        self.liq_rate_assumed: Optional[float] = None
+        self.liq_rate_observed: Optional[float] = None
+        # True when liq_guard may act on CRITICAL/FLATTEN, not just alert (docs/Gate-v1.0.10 §2.5).
+        self.margin_auto_reduce: bool = False
+        # Bars per strategy timeframe, filled by MarketFeed so the UI can show warm-up progress
+        # instead of "the strategy just is not firing".
+        # {"BTC_USDT:15m": {"bars": 12, "needed": 40, "eta_min": 420}}
+        self.kline_progress: Dict[str, dict] = {}
+        # Last REST backfill attempt: {"done": bool, "filled": {key: n}, "failed": ["key: err"]}
+        self.kline_backfill: Dict[str, Any] = {}
         self.time_offset_ms: float = 0.0
         self.rate_limit_hits_minute: int = 0
         self.close_intent_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -162,6 +175,24 @@ class SharedStateBus:
             buf[-1] = candle
         else:
             buf.append(candle)
+
+    def merge_klines(self, key: str, candles: list[dict]) -> int:
+        """Merge ascending historical bars into the buffer; returns how many were accepted.
+
+        Bars older than the buffer's last bar are dropped: the live feed already owns that range,
+        and rewriting older history mid-session would silently move every indicator.
+        """
+        buf = self.klines[key]
+        accepted = 0
+        for candle in candles:
+            if buf and candle["ts"] < buf[-1]["ts"]:
+                continue
+            if buf and candle["ts"] == buf[-1]["ts"]:
+                buf[-1] = candle
+            else:
+                buf.append(candle)
+            accepted += 1
+        return accepted
 
     def get_klines(self, symbol: str, timeframe: str) -> list[dict]:
         return list(self.klines[f"{symbol}:{timeframe}"])
@@ -208,6 +239,8 @@ class SharedStateBus:
             "boot_stage": self.boot_stage,
             "trading_ready": self.trading_ready,
             "market_source": self.market_source,
+            "kline_progress": {k: dict(v) for k, v in self.kline_progress.items()},
+            "kline_backfill": dict(self.kline_backfill),
             "feed_latency_ms": self.feed_latency_ms,
             "feed_alive": now - self.feed_heartbeat_ms < 30000 if self.feed_heartbeat_ms else False,
             "orchestrator_alive": now - self.orchestrator_heartbeat_ms < 30000
@@ -221,6 +254,9 @@ class SharedStateBus:
             "ai_budget_exhausted": self.ai_budget_exhausted,
             "ai_circuit_open": self.ai_circuit_open,
             "open_blocked_stale_market": self.open_blocked_stale_market,
+            "liq_rate_assumed": self.liq_rate_assumed,
+            "liq_rate_observed": self.liq_rate_observed,
+            "margin_auto_reduce": self.margin_auto_reduce,
             "reconcile_ok": self.reconcile_ok,
             "time_offset_ms": self.time_offset_ms,
             "watchdog_alive": now - self.watchdog_heartbeat_ms < 90000

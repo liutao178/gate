@@ -46,6 +46,8 @@ def _dirty(b: SharedStateBus) -> None:
     b.ai_circuit_open = True
     b.ai_budget_exhausted = True
     b.open_blocked_stale_market = True
+    b.kline_progress["BTC_USDT:15m"] = {"bars": 1, "needed": 40, "eta_min": 585}
+    b.kline_backfill = {"done": True, "failed": ["x: y"]}
     b.time_offset_ms = 123.0
     b.rate_limit_hits_minute = 9
     b.feed_heartbeat_ms = 1
@@ -85,6 +87,8 @@ def test_reset_clears_every_field():
     assert b.ai_circuit_open is False
     assert b.ai_budget_exhausted is False
     assert b.open_blocked_stale_market is False
+    assert b.kline_progress == {}
+    assert b.kline_backfill == {}
     assert b.time_offset_ms == 0.0
     assert b.rate_limit_hits_minute == 0
     assert b.feed_heartbeat_ms == 0

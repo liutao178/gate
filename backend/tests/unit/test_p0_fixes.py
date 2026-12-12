@@ -1139,6 +1139,264 @@ async def _reduce_position_books_actual_fill() -> None:
         assert [c["quantity"] for c in calls] == [Decimal("4"), Decimal("3"), Decimal("2")]
 
 
+async def _liq_rate_assumption_is_checked_against_the_exchange() -> None:
+    """`liq_maintenance_rate_assumed` is static config; Gate charges a tiered rate.
+
+    When the exchange's effective rate overtakes the assumption, the pre-open projected-room
+    estimate is optimistic, so the monitor must say so (P2) instead of staying silent.
+    """
+    from app.core import liq_guard
+
+    state: dict[str, Any] = {"rows": []}
+
+    async def get_positions(_s: Any) -> list[dict[str, Any]]:
+        return state["rows"]
+
+    async def get_account(_s: Any) -> dict[str, Decimal]:
+        return {"total": Decimal("1000"), "equity": Decimal("1000")}
+
+    # qty 0.515 BTC, notional ~24652 USDT @ 47868.8 -> mm 141.75 gives r_eff = 0.575% (BTC tier 3)
+    state["rows"] = [
+        {
+            "symbol": "BTC_USDT", "side": "LONG", "quantity": "5150", "entry_price": "47879",
+            "pos_margin_mode": "cross",
+            "raw": {
+                "mark_price": "47868.8", "liq_price": "45000",
+                "maintenance_margin": "141.75", "unrealised_pnl": "0",
+            },
+        }
+    ]
+
+    async def meta(symbol: str, settings: Any = None) -> dict[str, Any]:
+        # BTC_USDT quanto_multiplier: 0.0001 BTC per contract (as on Testnet)
+        return {"contract_multiplier": "0.0001", "qty_step": "1", "min_qty": "1"}
+
+    def patches():
+        return (
+            patch.object(gate_client, "get_positions", get_positions),
+            patch.object(gate_client, "get_account", get_account),
+            patch.object(gate_client, "get_market_meta", meta),
+        )
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, _):
+        p1, p2, p3 = patches()
+        with p1, p2, p3, capture_notifier() as emitted:
+            await liq_guard.evaluate(s, settings)
+        rate_events = [e for e in emitted if e["event_key"] == "LIQ_RATE_ASSUMED_LOW"]
+        assert len(rate_events) == 1, emitted
+        assert rate_events[0]["level"] == "P2"
+        assert abs(bus.liq_rate_observed - 0.00575) < 1e-6
+        assert abs(bus.liq_rate_assumed - 0.005) < 1e-12
+
+    # Raising the assumption above the real rate silences it.
+    async with env(
+        execution_mode="TESTNET", mock_market=False, liq_maintenance_rate_assumed=Decimal("0.006")
+    ) as (s, settings, _):
+        p1, p2, p3 = patches()
+        with p1, p2, p3, capture_notifier() as emitted:
+            await liq_guard.evaluate(s, settings)
+        assert [e for e in emitted if e["event_key"] == "LIQ_RATE_ASSUMED_LOW"] == []
+
+async def _liq_auto_reduce_ships_on_and_its_state_is_visible() -> None:
+    """docs/Gate-v1.0.10 §2.5: automatic liquidation-distance reduction ships ON.
+
+    The decision was "on before LIVE", so three things must hold:
+    * a fresh settings row defaults to ON (model default, not just the UI),
+    * `bus.margin_auto_reduce` mirrors it every pass (so the dashboard can say so),
+    * turning it OFF is still possible — and announces itself exactly once.
+    """
+    from app.core import liq_guard
+
+    state: dict[str, Any] = {"rows": []}
+    closes: list[dict] = []
+
+    async def get_positions(_s: Any) -> list[dict[str, Any]]:
+        return state["rows"]
+
+    async def get_account(_s: Any) -> dict[str, Decimal]:
+        return {"total": Decimal("841.086"), "equity": Decimal("835.4326")}
+
+    async def meta(symbol: str, settings: Any = None) -> dict[str, Any]:
+        return {"contract_multiplier": "0.0001", "qty_step": "1", "min_qty": "1"}
+
+    async def fake_close(_s: Any, **kw: Any) -> dict[str, Any]:
+        closes.append(kw)
+        return {"ok": True, "status": "FILLED", "exchange_order_id": "lq1", "average_fill_price": "47800"}
+
+    async def cancel(_s: Any, oid: str) -> dict[str, Any]:
+        return {"ok": True}
+
+    def patches():
+        return (
+            patch.object(gate_client, "get_positions", get_positions),
+            patch.object(gate_client, "get_account", get_account),
+            patch.object(gate_client, "get_market_meta", meta),
+            patch.object(gate_client, "close_position", fake_close),
+            patch.object(gate_client, "cancel_price_order", cancel),
+        )
+
+    # 1) Fresh install: ON by default, and published on the bus (even in DRY_RUN).
+    async with env() as (s, settings, _):
+        assert settings.margin_auto_reduce is True
+        with capture_notifier():
+            await liq_guard.evaluate(s, settings)
+        assert bus.margin_auto_reduce is True
+
+    # 2) CRITICAL with the default ON -> it actually reduces, no "pending" alert.
+    with_running = dict(execution_mode="TESTNET", mock_market=False,
+                        liq_target_distance_pct=Decimal("0.05"))
+    async with env(**with_running) as (s, settings, _):
+        s.add(_long(quantity=Decimal("5150"), symbol="BTC_USDT", contract_multiplier=Decimal("0.0001")))
+        await s.commit()
+        state["rows"] = _liq_rows("47868.8", "46467.33")  # room 2.928%
+        liq_guard._last_action_ts = 0.0
+        p1, p2, p3, p4, p5 = patches()
+        with p1, p2, p3, p4, p5, capture_notifier() as emitted:
+            res = await liq_guard.evaluate(s, settings)
+        assert res["level"] == "CRITICAL" and bus.margin_auto_reduce is True
+        assert [e for e in emitted if e["event_key"] == "LIQ_ACTION_PENDING"] == []
+        assert not [e for e in emitted if e["event_key"] == "LIQ_AUTO_REDUCE_OFF"]
+
+    # 3) Opting out still works, and says so exactly once per process.
+    async with env(execution_mode="TESTNET", mock_market=False, margin_auto_reduce=False) as (s, settings, _):
+        liq_guard._auto_reduce_off_alerted = False
+        p1, p2, p3, p4, p5 = patches()
+        with p1, p2, p3, p4, p5, capture_notifier() as emitted:
+            await liq_guard.evaluate(s, settings)
+            assert bus.margin_auto_reduce is False
+            await liq_guard.evaluate(s, settings)
+        off = [e for e in emitted if e["event_key"] == "LIQ_AUTO_REDUCE_OFF"]
+        assert len(off) == 1 and off[0]["level"] == "P1"
+        liq_guard._auto_reduce_off_alerted = False
+
+
+async def _unknown_intent_is_released_only_after_confirmation() -> None:
+    """docs/Gate-v1.0.10 §2.6: an UNKNOWN intent must not block every open forever.
+
+    `UNKNOWN` = "send attempted, but no *open* order matches". Three outcomes, in this order:
+      1. too recent -> keep blocking (the fill may still arrive over the private WS),
+      2. present in `/orders?status=finished` -> it DID reach Gate: FILLED/CANCELED,
+      3. nothing anywhere AND local/remote positions agree -> the send never landed: FAILED.
+    A position we cannot account for keeps the block (it could be our own fill).
+    """
+
+    def _intent(cid: str, *, age_sec: int) -> OrderIntent:
+        return OrderIntent(
+            client_order_id=cid, symbol="BTC_USDT", side="BUY", status="UNKNOWN", attempts=1,
+            quantity=Decimal("5"),
+            created_at=datetime.utcnow() - timedelta(seconds=age_sec),
+        )
+
+    async def no_finished(_s: Any, _symbol: str, **_kw: Any) -> list:
+        return []
+
+    def finished_with(_order: dict) -> Any:
+        async def _fn(_s: Any, _symbol: str, **_kw: Any) -> list:
+            return [_order]
+        return _fn
+
+    def patches(finished: Any, positions: list | None = None):
+        return (
+            _patch_exchange(positions=positions or [], price_orders={}),
+            patch.object(gate_client, "list_finished_orders", finished),
+        )
+
+    # 1) Fresh UNKNOWN keeps the block.
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(_intent("t-gat-fresh-0001", age_sec=5))
+        await s.commit()
+        p1, p2 = patches(no_finished)
+        with capture_notifier() as emitted, p1, p2:
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"] is False and result["block_open"] is True
+        assert not [e for e in emitted if e["event_key"] == "INTENT_RELEASED"]
+        async with Session() as chk:
+            row = await chk.scalar(
+                select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-fresh-0001")
+            )
+            assert row.status == "UNKNOWN"
+
+    # 2) Old + nothing on the exchange + positions agree -> FAILED, opens unblocked.
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(_intent("t-gat-old-0002", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
+        await s.commit()
+        p1, p2 = patches(no_finished)
+        with capture_notifier() as emitted, p1, p2:
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"] is True and result["block_open"] is False and result["drift_count"] == 0
+        assert [a["action"] for a in result["actions"]] == ["INTENT_RELEASED"]
+        async with Session() as chk:
+            row = await chk.scalar(
+                select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-old-0002")
+            )
+            assert row.status == "FAILED" and "released by reconciler" in (row.last_error or "")
+        released = [e for e in emitted if e["event_key"] == "INTENT_RELEASED"]
+        assert len(released) == 1 and released[0]["level"] == "P1"
+
+    # 3) Old but the order finished on the exchange -> resolved from history, not released.
+    fin = finished_with(
+        {"id": 42, "text": "t-gat-old-0003", "size": 5, "left": 0, "status": "finished"}
+    )
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(_intent("t-gat-old-0003", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
+        await s.commit()
+        p1, p2 = patches(fin)
+        with capture_notifier() as emitted, p1, p2:
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        async with Session() as chk:
+            row = await chk.scalar(
+                select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-old-0003")
+            )
+            assert row.status == "FILLED" and row.exchange_order_id == "42"
+        assert [a["action"] for a in result["actions"]] == ["INTENT_RESOLVED_FROM_HISTORY"]
+        assert [e for e in emitted if e["event_key"] == "INTENT_RESOLVED_FROM_HISTORY"]
+
+    # 4) Old, nothing on the exchange, but the exchange holds a position we do not -> keep blocking.
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(_intent("t-gat-old-0004", age_sec=recon_mod.UNKNOWN_INTENT_RELEASE_SEC + 60))
+        await s.commit()
+        p1, p2 = patches(no_finished, positions=[REMOTE_LONG])
+        with capture_notifier(), p1, p2:
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+        assert result["ok"] is False and result["block_open"] is True
+        async with Session() as chk:
+            row = await chk.scalar(
+                select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-old-0004")
+            )
+            assert row.status == "UNKNOWN"
+
+
+async def _stop_rest_poll_makes_one_positions_call_per_pass() -> None:
+    """`get_positions()` returns every contract at once; calling it per symbol cost N signed req/s."""
+    from app.core import stop_monitor as stop_mod
+    from app.core.stop_monitor import StopMonitor
+
+    calls: list[int] = []
+
+    async def get_positions(_s: Any) -> list[dict[str, Any]]:
+        calls.append(1)
+        return [
+            {"symbol": "BTC_USDT", "side": "LONG", "raw": {"mark_price": "101"}},
+            {"symbol": "ETH_USDT", "side": "LONG", "raw": {"mark_price": "202"}},
+        ]
+
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        for pid, sym in ((1, "BTC_USDT"), (2, "ETH_USDT")):
+            bus.hard_stops[pid] = HardStop(
+                position_id=pid, symbol=sym, side="LONG", stop_price=Decimal("90"),
+                price_type="MARK", quantity=Decimal("1"),
+            )
+        mon = StopMonitor()
+        with patch.object(stop_mod, "SessionLocal", Session), patch.object(
+            gate_client, "get_positions", get_positions
+        ):
+            await mon._poll_marks_once()
+
+        assert len(calls) == 1, f"{len(calls)} positions calls for 2 symbols"
+        assert mon._rest_marks["BTC_USDT"] == Decimal("101")
+        assert mon._rest_marks["ETH_USDT"] == Decimal("202")
+
+
 TESTS = [
     _pnl_includes_entry_fee_and_funding,
     _slippage_monitor_alerts_but_never_blocks,
@@ -1161,6 +1419,10 @@ TESTS = [
     _liq_monitor_failure_is_loud_and_fails_safe,
     _open_checks_projected_liq_distance,
     _liq_guard_levels_and_actions,
+    _liq_rate_assumption_is_checked_against_the_exchange,
+    _liq_auto_reduce_ships_on_and_its_state_is_visible,
+    _unknown_intent_is_released_only_after_confirmation,
+    _stop_rest_poll_makes_one_positions_call_per_pass,
     _funding_cost_budget_and_stale_data,
     _stop_monitor_local_take_profit,
     _backtest_reverse_exit_is_opt_in,

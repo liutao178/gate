@@ -338,7 +338,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | 独立监控循环 | ✅🧪 | `_liq_tick` 每 `liq_monitor_interval_sec` 秒评估，结果写 `bus.liq_positions` 与 `bus.liq_level` |
-| 自动处理开关 | ✅ | `margin_auto_reduce`（默认 **关**）：关闭时仅告警 `LIQ_ACTION_PENDING` |
+| 自动处理开关 | ✅ | `margin_auto_reduce`（默认 **开**，v1.0.10 起）：关闭时仅告警 `LIQ_ACTION_PENDING`；关闭状态每进程告警一次 `LIQ_AUTO_REDUCE_OFF`，并写入 `bus.margin_auto_reduce`（顶栏显示「自动处置: 开/关」） |
 | 降仓计划 | ✅ | `plan_cut` 选择目标仓位与数量，使降后 room 回到 `liq_target_distance_pct`(6%)；单步最多削减 `margin_reduce_ratio`(50%)；剩余不足最小量则全平 |
 | 冷却 | ✅ | `liq_reduce_cooldown_sec`(30s) |
 | 本地台账偏差 | ✅🧪 | 交易所仓位与本地记录不一致 `LIQ_LOCAL_DRIFT`：以交易所为准夹紧数量 |
@@ -710,7 +710,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | 参数 | 默认 |
 | --- | --- |
 | `min_margin_ratio` / `margin_ratio_warn` / `margin_ratio_reduce` | 0.2 / 3.0 / 1.5 |
-| `margin_auto_reduce` | false |
+| `margin_auto_reduce` | true |
 | `margin_reduce_ratio`（单步最大削减比例） | 0.5 |
 | `liq_watch / warn / critical / flatten_distance_pct` | 10% / 5% / 3% / 1.5% |
 | `liq_target_distance_pct` | 6% |
@@ -812,7 +812,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 ### 24.2 强平防护专项的未验证/待办
 
 - 跨档 `Q_max`（大仓位）、long 5× 预检组合、WS 驱动监控、`fill_ingest` 对 `t-lqx-` 成交的处理核对、平逐仓腿对全仓强平价的影响。
-- `margin_auto_reduce` 默认关闭；上 LIVE 前需自行决定是否开启，并在 Testnet 复测。
+- `margin_auto_reduce` 默认**开**（v1.0.10 起的上 LIVE 决定）；仍需在 Testnet 复测一次自动减仓/全平的实际下单路径。
 
 ### 24.3 上线前建议人工事项
 

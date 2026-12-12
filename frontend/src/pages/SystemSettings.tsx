@@ -264,7 +264,7 @@ export default function SystemSettings() {
               name="margin_auto_reduce"
               label="强平风险自动处置"
               valuePropName="checked"
-              tooltip="强平距离进入 CRITICAL 时自动减仓（全仓）/ 全平（逐仓），进入 FLATTEN 时全平。关闭时只发告警 LIQ_ACTION_PENDING，不下单。默认关闭，仅 TESTNET/LIVE"
+              tooltip="强平距离进入 CRITICAL 时自动减仓（全仓）/ 全平（逐仓），进入 FLATTEN 时全平。关闭时只发告警 LIQ_ACTION_PENDING，不下单。默认开启（上 LIVE 前的决定），仅 TESTNET/LIVE"
             >
               <Switch />
             </Form.Item>

@@ -213,7 +213,7 @@ class SettingsOut(BaseModel):
     max_exposure_multiple: Decimal = Decimal("3")
     ai_timeout_ms: int = 8000
     auto_flatten_on_drift: bool = False
-    margin_auto_reduce: bool = False
+    margin_auto_reduce: bool = True
     margin_reduce_ratio: Decimal = Decimal("0.5")
     liq_watch_distance_pct: Decimal = Decimal("0.10")
     liq_warn_distance_pct: Decimal = Decimal("0.05")

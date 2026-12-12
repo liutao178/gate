@@ -243,6 +243,48 @@ Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
 
 ---
 
+## 8. 行情只活在内存里：回填与降级的两条硬约束
+
+`bus.klines` 是内存 `deque(maxlen=500)`，不落库。由此有两条约定（设计见
+`docs/Gate-v1.0.10-行情可靠性.md`）：
+
+### 新增/修改周期时必须同步 `BACKFILL_TFS`
+
+`market_feed.BACKFILL_TFS` 与 `TF_SECONDS` 是两份列表。往 `TF_SECONDS` 加周期（或把某周期
+加进 WS 订阅）而没加进 `BACKFILL_TFS`，该周期重启后就要等 40 根实时 K 线才触发策略：
+15m 是 10 小时，1h 是 40 小时，4h 是 160 小时——**都不报错**。
+
+### 降级路径禁止"造"行情
+
+WS 断线走 `_tick_rest`，它只能发布**交易所真实价格**（`meta["raw"]["last_price"]` /
+`mark_price`）。两条禁令：
+
+- **不得用缓存价重发**（旧实现 `bus.set_price(last, last)`），否则冻结的行情看起来是新鲜的。
+- **不得在降级期间喂 K 线**（旧实现每 0.5s 拿冻结价调 `_update_candle`）。冻结价生成的平线会永久
+  留在 `bus.klines` 里，压小 ATR，连带把每根 ATR 止损的距离压到贴身。
+
+开仓判定必须保持 `open_blocked_stale_market = (价格不新鲜) or (处于 REST 兜底)`：REST 真价只让
+止损和仪表盘变准，**不解除开仓禁令**。
+
+### 不得编造 K 线字段
+
+`_update_candle` 只由 tick 驱动，一个 tick 只带价格。成交量必须来自 WS candle（`_apply_candle_volume`），
+ticker 路径的 volume 保持 0（“未知”）。旧实现用 `self._rng.gauss` 生成成交量，
+这份噪声会进图表和 AI 的 `indicators` 快照。同样：不得用缓存价“刷新”价格时间戳。
+
+开仓一直被拒 `RECONCILE_REQUIRED`（库里有意图卡在 `UNKNOWN`）时：
+
+```powershell
+cd backend
+.\.venv\Scripts\python -m scripts.clear_unknown_intents          # 只报告：每个意图交易所侧的真实情况
+.\.venv\Scripts\python -m scripts.clear_unknown_intents --yes    # 跑一轮对账（按三重确认自动释放）
+```
+
+`UNKNOWN` 意图会阻塞**所有**新开仓（`risk_guard` 返 `RECONCILE_REQUIRED`）。判定规则与脚本细节见
+`docs/Gate-v1.0.10-行情可靠性.md` §2.6；`--force` 只在确认单没到达交易所时使用。
+
+---
+
 ## 命令速查
 
 ```powershell

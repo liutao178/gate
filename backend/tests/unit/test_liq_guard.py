@@ -185,3 +185,44 @@ def test_max_leverage_for_room_is_the_inverse_of_projected_room():
             assert below >= need
     assert lg.max_leverage_for_room('LONG', D('1.5'), r) is None  # unreachable even at 1x
 
+
+
+# --------------------------------------------------------------- maintenance-rate assumption
+
+
+def _pos_with_rate(symbol: str, rate: str, mark: str = "47636.74", contracts: str = "2000") -> lg.LiqPos:
+    """Position whose effective maintenance rate is exactly `rate` (mm = rate * qty * mark)."""
+    mark_d, q = D(mark), D(contracts) * MULT
+    return lg.LiqPos(
+        symbol=symbol, side="LONG", mode="cross", contracts=D(contracts), mult=MULT,
+        entry=mark_d, mark=mark_d, liq=D("40000"), mm=D(rate) * q * mark_d, upl=D("0"),
+    )
+
+
+def test_observed_rate_is_the_worst_effective_rate():
+    positions = [_pos_with_rate("BTC_USDT", "0.00475"), _pos_with_rate("ETH_USDT", "0.0063")]
+    assert lg.observed_rate(positions) == D("0.0063")
+    assert lg.observed_rate([]) is None
+
+
+def test_rate_assumption_ignores_fee_level_noise():
+    # Testnet tier 1: r_eff 0.475% against the 0.5% assumption -> nothing to report.
+    assert lg.rate_assumption_low([_pos_with_rate("BTC_USDT", "0.00475")], D("0.005")) is None
+    # Tier 2 (0.525%) is 5% above the assumption -> still inside the 10% tolerance.
+    assert lg.rate_assumption_low([_pos_with_rate("BTC_USDT", "0.00525")], D("0.005")) is None
+
+
+def test_rate_assumption_flags_a_tier_crossing():
+    # Tier 3 (0.575%) is 15% above the assumption: pre-open projected room is optimistic.
+    worst = lg.rate_assumption_low([_pos_with_rate("BTC_USDT", "0.00575")], D("0.005"))
+    assert worst is not None
+    pos, rate = worst
+    assert pos.symbol == "BTC_USDT" and rate == D("0.00575")
+
+
+def test_rate_assumption_picks_the_worst_position_and_tolerates_unset_assumption():
+    positions = [_pos_with_rate("BTC_USDT", "0.0056"), _pos_with_rate("ETH_USDT", "0.011")]
+    worst = lg.rate_assumption_low(positions, D("0.005"))
+    assert worst is not None and worst[0].symbol == "ETH_USDT"
+    assert lg.rate_assumption_low(positions, None) is None
+    assert lg.rate_assumption_low(positions, D("0")) is None
