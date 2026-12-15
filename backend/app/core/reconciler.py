@@ -196,7 +196,6 @@ class Reconciler:
                         take_profit=pos.take_profit_price,
                     )
                     await self._ensure_position_stop(session, pos)
-
             # 3) Orphan: exchange has position, local does not
             for key, remote in remote_by_key.items():
                 if symbol and key[0] != symbol:
@@ -275,6 +274,13 @@ class Reconciler:
         """
         if settings.execution_mode == "DRY_RUN":
             return None
+        # A close WE just booked (manual / local stop / TP / NewsIntel) also shows up in the
+        # exchange's close history. Booking it again would double-count realised PnL: on
+        # 2026-12-14 the same close was written twice four seconds apart (`t-man-…`, then
+        # `t-xc-…`), which doubled the loss and then tripped the 4-consecutive-loss pause.
+        # `text` on the exchange's close row is the client order id we sent, so a local order with
+        # that id means "already accounted". Query it lazily per candidate instead of loading
+        # every order id.
         triggered: Optional[tuple[str, str, Optional[Decimal]]] = None
         for reason, oid, px in (
             ("STOP_LOSS_EXCHANGE", pos.protection_order_id, pos.stop_loss_price),
@@ -290,16 +296,40 @@ class Reconciler:
         opened_ts = (pos.opened_at or utcnow()).replace(tzinfo=timezone.utc).timestamp() - 5
         want_side = "long" if pos.side == "LONG" else "short"
         match: Optional[dict[str, Any]] = None
+        already_booked: Optional[dict[str, Any]] = None
         for row in await gate_client.get_position_close(settings, pos.symbol):
             try:
                 t = float(row.get("time") or 0)
             except (TypeError, ValueError):
                 continue
-            if t >= opened_ts and str(row.get("side") or "").lower() == want_side:
-                match = row
-                break
+            if t < opened_ts or str(row.get("side") or "").lower() != want_side:
+                continue
+            # The exchange's close row echoes the client order id of the close we sent. If we
+            # already have that order, this fill is booked; taking it again is a double count.
+            row_text = str(row.get("text") or "")
+            if row_text and await session.scalar(
+                select(TradeOrder.id).where(TradeOrder.client_order_id == row_text)
+            ):
+                already_booked = row
+                continue
+            match = row
+            break
 
         if triggered is None and match is None:
+            if already_booked is not None:
+                # The close we booked locally already covers the exchange row. Do NOT book it
+                # again, but make sure a race that left the position OPEN doesn't turn into a
+                # drift alarm: mark it closed without touching any PnL.
+                if pos.status in {"OPEN", "OPENING"}:
+                    pos.status = "CLOSED"
+                    pos.closed_at = pos.closed_at or utcnow()
+                    pos.close_reason = pos.close_reason or "EXCHANGE_CLOSED"
+                return {
+                    "action": "CLOSE_ALREADY_BOOKED",
+                    "symbol": pos.symbol,
+                    "side": pos.side,
+                    "client_order_id": str(already_booked.get("text") or ""),
+                }
             return None
 
         reason = triggered[0] if triggered else "EXCHANGE_CLOSED"
@@ -458,17 +488,10 @@ class Reconciler:
 
         actions: list[dict[str, Any]] = []
         await self._rearm_stop_if_missing(session, settings, pos, actions)
-        if pos.status == "OPEN":
-            bus.hard_stops[pos.id] = HardStop(
-                position_id=pos.id,
-                symbol=pos.symbol,
-                side=pos.side,
-                stop_price=pos.stop_loss_price or Decimal("0"),
-                price_type=pos.stop_trigger_price_type or "MARK",
-                quantity=pos.quantity,
-                version=1,
-                take_profit=pos.take_profit_price,
-            )
+        # Unconditional: `_rearm_stop_if_missing` may have downgraded the status to
+        # RECONCILIATION_REQUIRED, and a position must never be unprotected on the local side just
+        # because the *exchange* order could not be placed.
+        self._register_local_stop(pos)
         await self._ensure_position_stop(session, pos)
         await notifier.emit(
             event_key="ORPHAN_ADOPTED",
@@ -482,23 +505,48 @@ class Reconciler:
         )
         return pos
 
+    def _register_local_stop(self, pos: Position) -> None:
+        """Arm the in-process stop (stop_monitor) for a position, whatever the exchange state is.
+
+        This is the last line of defence and it must never depend on `status`: on 2026-12-14 an
+        adopted position ended up `RECONCILIATION_REQUIRED` (protection placement failed) and the
+        old `if pos.status == "OPEN"` guard skipped the local stop too — a real position with zero
+        protection, locally and on the exchange. `bus.hard_stops` is what `stop_monitor` scans every
+        200ms, so filling it is cheap and always correct.
+        """
+        if pos.id is None or pos.stop_loss_price is None:
+            return
+        bus.hard_stops[pos.id] = HardStop(
+            position_id=pos.id,
+            symbol=pos.symbol,
+            side=pos.side,
+            stop_price=pos.stop_loss_price,
+            price_type=pos.stop_trigger_price_type or "MARK",
+            quantity=pos.quantity,
+            version=int(getattr(pos, "stop_version", 1) or 1),
+            take_profit=pos.take_profit_price,
+        )
+
     async def _rearm_stop_if_missing(self, session, settings, pos: Position, actions: list) -> bool:
         """Exchange has the position; make sure a stop conditional order exists. Returns True when drift remains."""
         if pos.protection_order_id or pos.stop_loss_price is None:
             return False
-        prot = await gate_client.place_price_order(
-            settings,
-            symbol=pos.symbol,
-            side=pos.side,
-            quantity=pos.quantity,
-            trigger_price=pos.stop_loss_price,
-            price_type=pos.stop_trigger_price_type or "MARK",
-            rule=2 if pos.side == "LONG" else 1,
-            expiration=int(pos.protection_expiration or 604800),
-            reduce_only=True,
-            auto_size=True,
-            text=f"t-rsl-{pos.id}",
-        )
+        try:
+            prot = await gate_client.place_price_order(
+                settings,
+                symbol=pos.symbol,
+                side=pos.side,
+                quantity=pos.quantity,
+                trigger_price=pos.stop_loss_price,
+                price_type=pos.stop_trigger_price_type or "MARK",
+                rule=2 if pos.side == "LONG" else 1,
+                expiration=int(pos.protection_expiration or 604800),
+                reduce_only=True,
+                auto_size=True,
+                text=f"t-rsl-{pos.id}",
+            )
+        except Exception as exc:  # noqa: BLE001 - a raise here used to abort the whole reconcile run
+            prot = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
         if prot.get("ok"):
             pos.protection_order_id = str(prot.get("id") or "")
             actions.append({"action": "REARM_STOP", "symbol": pos.symbol, "id": pos.protection_order_id})
@@ -509,8 +557,21 @@ class Reconciler:
                 message=f"{pos.symbol} {pos.side} 补挂保护单 {pos.protection_order_id}",
                 dedupe_key=f"missing-stop:{pos.symbol}:{pos.side}",
             )
+            self._register_local_stop(pos)
             return False
+        # Could not place it: keep the position locally protected, block new opens, and say why.
+        self._register_local_stop(pos)
         pos.status = "RECONCILIATION_REQUIRED"
+        actions.append({"action": "REARM_STOP_FAILED", "symbol": pos.symbol, "error": str(prot.get("message") or "")})
+        await notifier.emit(
+            event_key="MISSING_STOP",
+            level="P0",
+            title="有仓无止损且补挂失败",
+            message=f"{pos.symbol} {pos.side} qty={pos.quantity} 交易所保护单补挂失败："
+            f"{str(prot.get('message') or prot.get('error_code') or 'unknown')[:200]}；"
+            "已启用本地止损并转 RECONCILIATION_REQUIRED，请人工确认",
+            dedupe_key=f"missing-stop-failed:{pos.symbol}:{pos.side}",
+        )
         return True
 
     # ------------------------------------------------------------------ G-08: auto_flatten_on_drift (orphans)

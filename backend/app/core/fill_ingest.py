@@ -15,13 +15,13 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.core.clock import utcfromtimestamp, utcnow
 from app.core.gate_client import GateClient
 from app.core.position_closer import CLOSE_CHANNELS
 from app.database import SessionLocal
-from app.models import OrderIntent, Strategy, TradeFill, TradeOrder
+from app.models import OrderIntent, Position, Strategy, TradeFill, TradeOrder
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal("0")
@@ -140,6 +140,83 @@ async def ingest_orders(rows: Any) -> int:
     return touched
 
 
+async def sync_order_from_fills(session: Any, order: TradeOrder) -> Decimal:
+    """Bring `TradeOrder.filled_quantity/status` in line with the fills we have for it.
+
+    `ingest_orders` (the orders channel) is the only other writer of filled_quantity, and it can
+    miss the final state: on 2026-12-15 order #19 filled 56 via three partials while a timeout
+    cancel raced and returned ORDER_NOT_FOUND, leaving the order UNKNOWN with filled_quantity 13.
+    """
+    fills = (
+        await session.scalars(select(TradeFill).where(TradeFill.order_id == order.id))
+    ).all()
+    total = sum((_dec(f.quantity) for f in fills), ZERO)
+    if total <= 0:
+        return ZERO
+    notional = sum((_dec(f.price) * _dec(f.quantity) for f in fills), ZERO)
+    order.filled_quantity = total
+    if notional > 0:
+        order.average_fill_price = notional / total
+    ordered = _dec(order.quantity)
+    if ordered > 0 and total >= ordered and order.status in NON_TERMINAL:
+        order.status = "FILLED"
+        order.finished_at = order.finished_at or utcnow()
+        intent = await session.scalar(
+            select(OrderIntent).where(OrderIntent.client_order_id == order.client_order_id)
+        )
+        if intent is not None:
+            intent.status = "FILLED"
+    elif order.status in NON_TERMINAL:
+        order.status = "PARTIALLY_FILLED"
+    return total
+
+
+async def sync_position_entry_price(session: Any, order: TradeOrder) -> None:
+    """Re-average `Position.entry_price` when another entry order fills into the same position.
+
+    On 2026-12-15 position #9 was opened by #18 @44259.8 and #19 added 56 @44300.8; the exchange
+    showed the weighted 44280.3 while the local position kept #18's single-order price. Entry orders
+    are the `t-gat-*` ones; close orders (t-fst-/t-man-/...) must never move the entry price.
+    """
+    if not str(getattr(order, "client_order_id", "") or "").startswith("t-gat-"):
+        return
+    side = "LONG" if str(order.side).upper() == "BUY" else "SHORT"
+    pos = await session.scalar(
+        select(Position).where(
+            Position.symbol == order.symbol,
+            Position.side == side,
+            Position.status.in_(["OPEN", "OPENING"]),
+            Position.execution_mode == order.execution_mode,
+        )
+    )
+    if pos is None:
+        return
+    entry_orders = (
+        await session.scalars(
+            select(TradeOrder).where(
+                TradeOrder.symbol == order.symbol,
+                TradeOrder.side == order.side,
+                TradeOrder.client_order_id.startswith("t-gat-"),
+                TradeOrder.execution_mode == order.execution_mode,
+                or_(
+                    TradeOrder.created_at >= (pos.opened_at or order.created_at),
+                    TradeOrder.client_order_id == (pos.entry_order_id or ""),
+                ),
+            )
+        )
+    ).all()
+    ids = [o.id for o in entry_orders if o.id is not None]
+    if not ids:
+        return
+    fills = (
+        await session.scalars(select(TradeFill).where(TradeFill.order_id.in_(ids)))
+    ).all()
+    total = sum((_dec(f.quantity) for f in fills), ZERO)
+    notional = sum((_dec(f.price) * _dec(f.quantity) for f in fills), ZERO)
+    if total > 0 and notional > 0:
+        pos.entry_price = notional / total
+
+
 async def ingest_user_trades(rows: Any) -> int:
     """Insert new fills (deduped by exchange fill id). Returns number of new fills."""
     inserted = 0
@@ -183,6 +260,10 @@ async def ingest_user_trades(rows: Any) -> int:
             )
             order.fee_amount = _dec(order.fee_amount) + fee
             order.fee_currency = order.fee_currency or "USDT"
+            # The orders channel may never deliver the final state of a partial-filled order
+            # (see the docstring of sync_order_from_fills).
+            await sync_order_from_fills(session, order)
+            await sync_position_entry_price(session, order)
             # PnL for system close orders was booked at close time without a fee (REST ack has none):
             # deduct the real fee now so daily-loss accounting matches the exchange.
             if fee > 0 and order.exec_channel in CLOSE_CHANNELS and _dec(order.realized_pnl) != 0:

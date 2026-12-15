@@ -253,8 +253,11 @@ async def test_live_mode_with_mock_market_is_rejected():
 
 @pytest.mark.asyncio
 async def test_risk_guard_rejection_blocks_entry():
-    async with orch_env() as (session, _settings, Session):
-        # Oversized risk -> EXPOSURE_EXCEEDED from RiskGuard
+    async with orch_env() as (session, settings, Session):
+        # Oversized risk is now clamped to the per-position cap (see _position_cap_clamps_...).
+        # A cap so small that even one min-size contract does not fit still rejects.
+        settings.max_position_notional_pct = Decimal("0.000001")
+        await session.commit()
         st = await _add_strategy(session, risk_per_trade_pct=Decimal("0.5"))
         await orch.trading_orchestrator._handle_event(_signal_event(st.id))
         async with Session() as chk:

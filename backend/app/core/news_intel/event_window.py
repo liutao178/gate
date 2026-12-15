@@ -24,6 +24,7 @@ from app.core.news_intel.position_actions import (
 from app.core.news_intel.taxonomy import resolve_scope
 from app.core.news_intel.window_merge import plan_merges
 from app.core.notifier import notifier
+from app.core.position_closer import cancel_entry_protection
 from app.core.shared_bus import bus
 from app.models import (
     AuditLog,
@@ -852,6 +853,7 @@ class EventWindowManager:
                         await gate_client.cancel_order(
                             settings, o.client_order_id, exchange_order_id=o.exchange_order_id
                         )
+                        await cancel_entry_protection(settings, o)
                         break
                     except Exception as exc:  # noqa: BLE001
                         if attempt >= 2:

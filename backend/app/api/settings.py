@@ -249,7 +249,13 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
 
     # Manually changing equity or switching execution mode re-bases the drawdown peak; otherwise an
     # intentional edit (e.g. 10000 -> 5000 in DRY_RUN) would immediately look like a 50% drawdown.
-    if row.execution_mode != orig_mode or row.account_equity_usdt != orig_equity:
+    if row.execution_mode != orig_mode:
+        # A mode switch changes what "equity" even means (simulated vs. the exchange balance), so the
+        # old peak is meaningless and ratcheting it forward is what blocked TESTNET on 2026-12-14:
+        # peak 9898 (DRY_RUN) vs equity 48 (testnet) = a permanent 99.5% drawdown. Clear it and let
+        # the next reconcile seed it from the real account.
+        row.equity_peak_usdt = None
+    elif row.account_equity_usdt != orig_equity:
         row.equity_peak_usdt = row.account_equity_usdt
 
     await db.commit()

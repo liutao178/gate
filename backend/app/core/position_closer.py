@@ -64,6 +64,44 @@ def _is_real_id(order_id: Optional[str]) -> bool:
     return bool(order_id) and not str(order_id).startswith(_FAKE_ID_PREFIXES)
 
 
+def _position_order_prefixes(pos: Position) -> tuple[str, ...]:
+    """Client-order-id prefixes of every conditional order this position may have spawned.
+
+    Recorded ids (`protection_order_id` / `take_profit_order_id`) only cover the *first* pair. The
+    re-arm path (`t-rsl-<pos.id>`) and NewsIntel tighten (`t-nt-` / `t-rb-`) create more, and those
+    were left behind on the exchange after a close: on 2026-12-14 three `auto_size=close_long`
+    conditionals survived `position #8`, ready to flatten the *next* long entry.
+    """
+    prefixes = [f"t-rsl-{pos.id}"]
+    entry = str(getattr(pos, "entry_order_id", "") or "")
+    if entry:
+        short = entry[:12]
+        prefixes += [f"t-sl-{short}", f"t-tp-{short}"]
+    return tuple(prefixes)
+
+
+async def _open_conditional_orders(settings: Any, symbol: str) -> list[tuple[str, str]]:
+    """(id, text) for open conditional orders on `symbol`. Best-effort: [] on any failure."""
+    try:
+        rows = await gate_client._request(
+            settings,
+            "GET",
+            f"/futures/{gate_client.SETTLE}/price_orders",
+            query={"contract": symbol, "status": "open"},
+            auth=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - a listing failure must not break the close path
+        log.warning("conditional order listing failed for %s: %s", symbol, exc)
+        return []
+    out: list[tuple[str, str]] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        initial = row.get("initial") if isinstance(row.get("initial"), dict) else {}
+        out.append((str(row.get("id") or ""), str(initial.get("text") or "")))
+    return out
+
+
 async def cancel_residual_protection(
     settings: Any, pos: Position, skip_ids: Iterable[str] = ()
 ) -> list[str]:
@@ -71,10 +109,36 @@ async def cancel_residual_protection(
     if settings.execution_mode == "DRY_RUN":
         return []
     skip = {str(s) for s in skip_ids if s}
-    failed: list[str] = []
+    targets: list[str] = []
     for oid in (pos.protection_order_id, pos.take_profit_order_id):
-        if not _is_real_id(oid) or str(oid) in skip:
+        if _is_real_id(oid) and str(oid) not in skip:
+            targets.append(str(oid))
+    # Plus anything on the exchange that carries this position's text prefix but was never recorded.
+    prefixes = _position_order_prefixes(pos)
+    for oid, text in await _open_conditional_orders(settings, pos.symbol):
+        if not oid or oid in skip or oid in targets:
             continue
+        if text and text.startswith(prefixes):
+            log.info("cancelling unrecorded conditional %s (%s) for position #%s", oid, text, pos.id)
+            targets.append(oid)
+
+    failed = await _cancel_conditionals(settings, targets)
+    if failed:
+        await notifier.emit(
+            event_key="RESIDUAL_PROTECTION_ORDER",
+            level="P1",
+            title="平仓后条件单撤销失败",
+            message=f"{pos.symbol} 仓位 #{pos.id} 的条件单 {failed} 未能撤销，请手动检查 Gate 条件单列表",
+            dedupe_key=f"residual:{pos.id}",
+            payload={"position_id": pos.id, "order_ids": failed},
+        )
+    return failed
+
+
+async def _cancel_conditionals(settings: Any, ids: Iterable[str]) -> list[str]:
+    """Cancel conditional-order ids; 'not found' means already finished → not a failure."""
+    failed: list[str] = []
+    for oid in ids:
         try:
             res = await gate_client.cancel_price_order(settings, str(oid))
         except Exception as exc:  # noqa: BLE001
@@ -85,14 +149,46 @@ async def cancel_residual_protection(
         if "not_found" in msg or "not found" in msg or "order_not_exist" in msg:
             continue  # already finished/cancelled on the exchange
         failed.append(str(oid))
+    return failed
+
+
+async def cancel_entry_protection(settings: Any, order: Any) -> list[str]:
+    """Cancel the SL/TP conditionals placed together with an entry order that ended unfilled.
+
+    Protections are placed at entry time (the unprotected-window design), so a cancelled entry used
+    to leave them behind: on 2026-12-15 order #17 (CANCELED, 0 filled) kept
+    `t-sl-/t-tp-t-gat-6cba86` on the exchange with `auto_size=close_short`. Those can later close an
+    unrelated position. A *partially* filled entry keeps its conditionals — they protect the
+    resulting position.
+    """
+    if settings.execution_mode == "DRY_RUN":
+        return []
+    if Decimal(str(getattr(order, "filled_quantity", 0) or 0)) > 0:
+        return []
+    targets: list[str] = []
+    prot = getattr(order, "protection_json", None)
+    if isinstance(prot, dict):
+        for key in ("stop_order_id", "tp_order_id"):
+            oid = str(prot.get(key) or "")
+            if _is_real_id(oid) and oid not in targets:
+                targets.append(oid)
+    cid = str(getattr(order, "client_order_id", "") or "")
+    if cid:
+        prefixes = (f"t-sl-{cid[:12]}", f"t-tp-{cid[:12]}")
+        for oid, text in await _open_conditional_orders(settings, str(order.symbol)):
+            if oid and oid not in targets and text and text.startswith(prefixes):
+                targets.append(oid)
+    if not targets:
+        return []
+    failed = await _cancel_conditionals(settings, targets)
     if failed:
         await notifier.emit(
             event_key="RESIDUAL_PROTECTION_ORDER",
             level="P1",
-            title="平仓后条件单撤销失败",
-            message=f"{pos.symbol} 仓位 #{pos.id} 的条件单 {failed} 未能撤销，请手动检查 Gate 条件单列表",
-            dedupe_key=f"residual:{pos.id}",
-            payload={"position_id": pos.id, "order_ids": failed},
+            title="撤单后条件单撤销失败",
+            message=f"{order.symbol} 入场单 {order.client_order_id} 已撤单，但保护单 {failed} 未能撤销，请手动检查 Gate 条件单列表",
+            dedupe_key=f"entry-residual:{order.client_order_id}",
+            payload={"client_order_id": order.client_order_id, "order_ids": failed},
         )
     return failed
 

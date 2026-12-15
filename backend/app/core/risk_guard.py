@@ -386,8 +386,42 @@ class RiskGuard:
                 rounding=ROUND_DOWN
             ) * qty_step
             notional = qty * entry_price * contract_multiplier
-        if notional > equity * Decimal(settings.max_position_notional_pct):
-            return RiskDecision(False, "EXPOSURE_EXCEEDED")
+        # A per-position cap must include what the symbol already holds. On 2026-12-15 two
+        # 56-contract entries (each inside the 250 USDT cap) produced a 112-contract position = 49%
+        # of equity — the check only looked at the new order.
+        held_notional = Decimal("0")
+        for p in open_positions:
+            if p.symbol != symbol:
+                continue
+            mk_p = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol)
+            ref_px = Decimal(str(mk_p)) if mk_p else Decimal(str(p.entry_price or 0))
+            held_notional += abs(
+                ref_px * Decimal(str(p.quantity or 0)) * Decimal(str(p.contract_multiplier or 1))
+            )
+        pos_cap = equity * Decimal(settings.max_position_notional_pct)
+        headroom = pos_cap - held_notional
+        if notional > headroom:
+            # Shrink to the remaining headroom instead of rejecting. The old
+            #   if notional > cap: return EXPOSURE_EXCEEDED
+            # made the cap a *minimum* size requirement: with risk_per_trade_pct=1% and a 2.45%
+            # stop the risk-sized notional is 40.9% of equity against a 25% cap, so on 2026-12-15
+            # TESTNET every signal was rejected forever (34 in one hour). A smaller position still
+            # respects both budgets — it just risks less than the allowed risk budget.
+            qty = (
+                max(headroom, Decimal("0")) / (entry_price * contract_multiplier) / qty_step
+            ).to_integral_value(rounding=ROUND_DOWN) * qty_step
+            notional = qty * entry_price * contract_multiplier
+            if qty < min_qty:
+                return RiskDecision(
+                    False,
+                    "EXPOSURE_EXCEEDED",
+                    details={
+                        "raw_qty": str(raw_qty),
+                        "clamped_qty": str(qty),
+                        "position_cap": str(pos_cap),
+                        "held_notional": str(held_notional),
+                    },
+                )
 
         min_notional = Decimal(getattr(settings, "min_notional_usdt", None) or "5")
         if notional < min_notional:

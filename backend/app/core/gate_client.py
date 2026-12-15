@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any, Optional
 
 import httpx
@@ -18,6 +19,21 @@ from app.core.time_sync import time_sync
 from app.models import SystemSetting
 
 MIN_TRIGGER_EXPIRATION_S = 86400
+logger = logging.getLogger(__name__)
+
+
+def align_trigger_price(price: Decimal, tick: Decimal, *, up: bool) -> Decimal:
+    """Round a conditional trigger onto the contract's price tick.
+
+    Gate answers an off-tick trigger with `AUTO_INVALID_PARAM_TRIGGER_PRICE` ("price is not an
+    integer multiple of a price unit"). On 2026-12-14 that rejected the take-profit order of a
+    TESTNET entry (ETH_USDT tick 0.05, computed trigger 1471.38). Rounded *away* from the current
+    price so the order cannot trigger immediately: rule 1 (>=) rounds up, rule 2 (<=) rounds down.
+    """
+    if tick <= 0 or price <= 0:
+        return price
+    rounding = ROUND_CEILING if up else ROUND_FLOOR
+    return (price / tick).to_integral_value(rounding=rounding) * tick
 
 
 def parse_pos_margin_mode(p: dict[str, Any]) -> str:
@@ -63,6 +79,11 @@ class GateClient:
         self._open_orders: dict[str, dict[str, Any]] = {}  # client_order_id -> exchange meta
         self._429_timestamps: list[float] = []
         self.key_permissions: dict[str, Any] = {}
+        # Gate account position mode per execution mode ("single" / "dual" / "dual_plus"), as
+        # reported by /futures/{settle}/accounts. `get_market_meta` used to hard-code "single", so
+        # the orchestrator's dual-mode guard could never fire — a hedge-mode LIVE account would have
+        # been traded with one-way assumptions.
+        self.position_mode_by_mode: dict[str, str] = {}
 
     async def ensure_worker(self) -> None:
         """Start the serialized write worker if it is not alive in the current event loop.
@@ -161,8 +182,22 @@ class GateClient:
                             err = resp.json()
                         except Exception:
                             err = {"message": resp.text}
+                        # Say *which* request failed and echo the exchange's own words. On
+                        # 2026-12-14 a TESTNET entry filled but the client surfaced only
+                        # "Gate HTTP 400: INCREASE_POSITION" — no method, no path, no body — and it
+                        # was impossible to tell whether the entry or the protection order failed.
+                        detail = err.get("label") or err.get("message") or err
+                        message = (err.get("message") or "") if isinstance(err, dict) else ""
+                        logger.warning(
+                            "Gate %s %s -> HTTP %s %s %s",
+                            method.upper(),
+                            request_path,
+                            resp.status_code,
+                            detail,
+                            (message if message and message != detail else "")[:300],
+                        )
                         raise RuntimeError(
-                            f"Gate HTTP {resp.status_code}: {err.get('label') or err.get('message') or err}"
+                            f"Gate HTTP {resp.status_code} {method.upper()} {request_path}: {detail}"
                         )
                     if resp.status_code == 204 or not resp.content:
                         return None
@@ -239,6 +274,9 @@ class GateClient:
                 }
             acct = await self._request(probe, "GET", f"/futures/{self.SETTLE}/accounts", auth=True)
             available = (acct or {}).get("available") if isinstance(acct, dict) else None
+            pm = str((acct or {}).get("position_mode") or "").lower() if isinstance(acct, dict) else ""
+            if pm:
+                self.position_mode_by_mode[mode] = pm
             return {
                 "mode": mode,
                 "configured": True,
@@ -246,6 +284,7 @@ class GateClient:
                 "base_url": base,
                 "time_sync": ts,
                 "available": available,
+                "position_mode": pm or None,
                 "error": None,
             }
         except Exception as exc:  # noqa: BLE001
@@ -414,6 +453,9 @@ class GateClient:
             eq = Decimal(str(settings.account_equity_usdt or 0))
             return {"total": eq, "available": eq, "unrealised_pnl": Decimal("0"), "equity": eq}
         raw = await self._request(settings, "GET", f"/futures/{self.SETTLE}/accounts", auth=True) or {}
+        pm = str(raw.get("position_mode") or "").lower() if isinstance(raw, dict) else ""
+        if pm:
+            self.position_mode_by_mode[settings.execution_mode] = pm
 
         def _d(key: str) -> Optional[Decimal]:
             v = raw.get(key)
@@ -635,6 +677,7 @@ class GateClient:
                 "qty_step": "0.001",
                 "min_qty": "0.001",
                 "price_precision": 2,
+                "price_tick": "0.01",
                 "contract_multiplier": "1",
                 "position_mode": "single",
                 "pos_margin_mode": "cross",
@@ -656,8 +699,10 @@ class GateClient:
             "qty_step": str(c.get("order_size_min") or c.get("order_size_step") or "1"),
             "min_qty": str(c.get("order_size_min") or "1"),
             "price_precision": int(c.get("order_price_round") and str(c.get("order_price_round")).count("0") or 2),
+            # Gate requires conditional trigger prices to be an integer multiple of this tick.
+            "price_tick": str(c.get("order_price_round") or "0.01"),
             "contract_multiplier": str(c.get("quanto_multiplier") or "1"),
-            "position_mode": "single",
+            "position_mode": self.position_mode_by_mode.get(settings.execution_mode, "unknown"),
             "pos_margin_mode": "cross",
             "leverage": str(c.get("leverage_max") or "2"),
             "funding_rate": float(c.get("funding_rate") or 0),
@@ -700,6 +745,17 @@ class GateClient:
     ) -> dict[str, Any]:
         """Create ordinary conditional / plan order (not TrailOrder). Prefer auto_size."""
         pt = to_price_type("CONDITIONAL", price_type)
+        # Gate rejects an off-tick trigger (AUTO_INVALID_PARAM_TRIGGER_PRICE). Align here so every
+        # caller is covered — the entry path, the reconciler re-arm and NewsIntel tighten alike.
+        try:
+            meta = await self.get_market_meta(symbol, settings=settings)
+            trigger_price = align_trigger_price(
+                Decimal(str(trigger_price)),
+                Decimal(str(meta.get("price_tick") or "0")),
+                up=(int(rule) == 1),
+            )
+        except Exception as exc:  # noqa: BLE001 - alignment is best-effort; the exchange re-checks
+            logger.warning("trigger price alignment skipped for %s: %s", symbol, exc)
         # Protective orders are always reduce-only: `initial` below hardcodes it, ignoring
         # the `reduce_only` argument on purpose (a protective order must never open exposure).
         if settings.execution_mode == "DRY_RUN":
@@ -1095,7 +1151,7 @@ class GateClient:
                 stop_order_id = str(prot.get("id") or "") or None
             else:
                 # protection failed — attempt reduce-only market close
-                await self._live_close(
+                flat = await self._live_close(
                     settings,
                     {
                         "symbol": symbol,
@@ -1105,12 +1161,21 @@ class GateClient:
                         "backoff_ms": payload.get("backoff_ms"),
                     },
                 )
+                flat_ok = bool((flat or {}).get("ok"))
+                # Say which of the two things happened: "entry filled, could not protect, flattened"
+                # is recoverable; "…and the flatten failed too" is a live unprotected position and
+                # must stay UNKNOWN so reconcile blocks new opens.
                 return {
                     "ok": False,
-                    "status": "UNKNOWN",
-                    "error_code": "PROTECTION_FAILED",
-                    "message": "stop protection failed; flatten attempted",
+                    "status": "REJECTED" if flat_ok else "UNKNOWN",
+                    "error_code": "PROTECTION_FAILED" if flat_ok else "PROTECTION_FAILED_FLATTEN_FAILED",
+                    "message": (
+                        f"stop protection failed, position flattened (entry {oid})"
+                        if flat_ok
+                        else f"stop protection failed AND flatten failed (entry {oid}) — UNPROTECTED position"
+                    ),
                     "exchange_order_id": oid,
+                    "raw": flat,
                 }
         if take_profit and not reduce_only:
             rule = 1 if pos_side == "LONG" else 2

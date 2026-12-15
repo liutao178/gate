@@ -81,6 +81,7 @@ class OpenAIAgent:
         funding: dict[str, Any] | None,
         custom_prompt: str | None,
         allow_mock: bool,
+        signal_context: dict[str, Any] | None = None,
     ) -> AgentResult:
         provider = (settings.ai_provider or "openai").lower()
         model = settings.openai_model or AI_PROVIDER_PRESETS.get(provider, {}).get("model", "gpt-4o-mini")
@@ -136,13 +137,29 @@ class OpenAIAgent:
                 error_code="AI_UNAVAILABLE",
             )
 
+        # The model used to receive raw indicators only, with no hint of what it was judging. So it
+        # read "RSI 78 + price above the upper band" as "overbought, do not chase" and vetoed the
+        # trade — while the strategy's own rule is to SHORT exactly there. Worse, ticker-driven bars
+        # carry `volume = 0` by design ("unknown"), which the model reported back as corrupt data and
+        # treated as a hard veto (10/10 rejections on 2026-12-13, every one citing it).
         system = (
-            "你是量化交易风控研判助手。只能返回 JSON，字段: "
-            "approve(bool), confidence(0-1), adjusted_sl_atr(1.0-2.5), adjusted_tp_atr(1.5-6.0), reasoning(中文)。"
-            "不得给出下单数量、杠杆、交易对或方向指令。"
+            "你是量化交易风控研判助手。"
+            "你会收到一个**方向已由策略决定**的信号（signal 字段：LONG/SHORT）；"
+            "你的任务是判断这个信号是否值得放行，而不是判断该做多还是做空——方向、数量、杠杆都不是你的职责。"
+            "只能返回 JSON，字段: approve(bool), confidence(0-1), adjusted_sl_atr(1.0-2.5), "
+            "adjusted_tp_atr(1.5-6.0), reasoning(中文)。"
+            "注意：indicators.volume 为 null 表示当前 bar 的成交量未知（数据源只有 ticker，不携带成交量），"
+            "不代表零成交，也不要据此判定数据损坏；量能确实缺失时可以降低 confidence，"
+            "但不要把它当成唯一的否决理由。"
         )
+        fields = dict(indicators)
+        if fields.get("volume") == 0:
+            # 0 was still a lie: "no trades" and "we cannot see the volume" are different facts.
+            fields["volume"] = None
+            fields["volume_note"] = "null = 当前 bar 成交量未知（非零成交）"
         user_payload = {
-            "indicators": indicators,
+            "signal": signal_context or {},
+            "indicators": fields,
             "positions": positions_overview,
             "funding": funding,
             "custom_prompt": (custom_prompt or "")[:2000],

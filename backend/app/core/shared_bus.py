@@ -99,6 +99,10 @@ class SharedStateBus:
         self.feed_heartbeat_ms: int = 0
         self.orchestrator_heartbeat_ms: int = 0
         self.reconcile_heartbeat_ms: int = 0
+        # Effective cadence of the periodic reconcile cycle. `reconcile_heartbeat_ms` is only
+        # touched by a *successful* run, so liveness must be judged against this rather than a fixed
+        # 30s: with the default 60s cycle the dashboard used to show "reconcile dead" half the time.
+        self.reconcile_interval_sec: int = 60
         self.watchdog_heartbeat_ms: int = 0
         self.market_source: str = "mock"
         # Tracked symbols whose quote is older than `max_market_data_age_ms`, but only among the
@@ -251,7 +255,8 @@ class SharedStateBus:
             "orchestrator_alive": now - self.orchestrator_heartbeat_ms < 30000
             if self.orchestrator_heartbeat_ms
             else False,
-            "reconcile_alive": now - self.reconcile_heartbeat_ms < 30000
+            "reconcile_alive": now - self.reconcile_heartbeat_ms
+            < max(90_000, int(self.reconcile_interval_sec or 60) * 2_500)
             if self.reconcile_heartbeat_ms
             else False,
             "gate_status": self.gate_status,

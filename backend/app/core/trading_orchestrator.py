@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -11,11 +12,11 @@ from sqlalchemy import select
 
 from app.core import liq_guard
 from app.core.clock import utcnow
-from app.core.gate_client import gate_client
+from app.core.gate_client import align_trigger_price, gate_client
 from app.core.notifier import notifier
 from app.core.openai_agent import openai_agent
 from app.core.pnl import evaluate_margin, update_equity_peak
-from app.core.position_closer import close_position_market
+from app.core.position_closer import cancel_entry_protection, close_position_market
 from app.core.reconciler import reconciler
 from app.core.risk_guard import risk_guard
 from app.core.shared_bus import HardStop, MarketEvent, bus
@@ -73,6 +74,9 @@ class TradingOrchestrator:
         self._running = False
         self._ai_last_by_symbol: dict[str, float] = {}
         self._ai_inflight = 0
+        # One-shot startup check: can a single minimum-size contract fit inside the per-position
+        # notional cap at all? See `_check_min_size_reachable`.
+        self._min_size_checked = False
 
     async def start(self) -> None:
         if self._task and not self._task.done():
@@ -192,6 +196,43 @@ class TradingOrchestrator:
                 )
         return interval
 
+    async def _check_min_size_reachable(self, settings: Any) -> None:
+        """Warn once when the *smallest* possible contract already exceeds the position cap.
+
+        A 48 USDT testnet account, `max_position_notional_pct=0.25` and ETH_USDT's 1-contract
+        minimum (0.01 ETH ≈ 14.8 USDT) cannot satisfy both `>= min_notional` and `<= cap`, so
+        every entry fails as EXPOSURE_EXCEEDED with nothing in the log explaining why. This is a
+        configuration deadlock, not a market condition.
+        """
+        equity = Decimal(str(settings.account_equity_usdt or 0))
+        if equity <= 0:
+            return
+        cap = equity * Decimal(str(settings.max_position_notional_pct or 0))
+        if cap <= 0:
+            return
+        unreachable: list[str] = []
+        for symbol in list(settings.allowed_symbols_json or [])[:4]:
+            meta = await gate_client.get_market_meta(symbol, settings=settings)
+            multiplier = Decimal(str(meta.get("contract_multiplier") or 1))
+            min_qty = Decimal(str(meta.get("min_qty") or 1))
+            mark = bus.latest_marks.get(symbol) or bus.latest_prices.get(symbol)
+            if not mark:
+                continue
+            min_notional = min_qty * multiplier * Decimal(str(mark))
+            if min_notional > cap:
+                unreachable.append(f"{symbol} 1 张={min_notional:.2f} USDT > 上限 {cap:.2f} USDT")
+        if not unreachable:
+            return
+        await notifier.emit(
+            event_key="SIZE_UNREACHABLE",
+            level="P1",
+            title="最小下单量已超过每仓上限",
+            message="；".join(unreachable)
+            + f"（权益 {equity:.2f}，max_position_notional_pct={settings.max_position_notional_pct}）"
+            "；任何开仓都会以 EXPOSURE_EXCEEDED 被拒，请调高上限或换更小的合约",
+            dedupe_key="size-unreachable",
+        )
+
     async def _reconcile_loop(self) -> None:
         while self._running:
             interval = 60
@@ -199,6 +240,14 @@ class TradingOrchestrator:
                 async with SessionLocal() as session:
                     settings = await get_system_settings(session)
                     interval = max(30, min(300, settings.reconcile_interval_seconds or 60))
+                    # `reconcile_alive` is judged against this, not a fixed 30s window.
+                    bus.reconcile_interval_sec = interval
+                    if settings.execution_mode != "DRY_RUN" and not self._min_size_checked:
+                        self._min_size_checked = True
+                        try:
+                            await self._check_min_size_reachable(settings)
+                        except Exception as exc:  # noqa: BLE001 - a check must not break reconcile
+                            logging.getLogger(__name__).warning("min-size reachability check failed: %s", exc)
                     if settings.execution_mode != "DRY_RUN":
                         hc = await gate_client.health_check(settings)
                         settings.gate_status = gate_client.status
@@ -237,6 +286,9 @@ class TradingOrchestrator:
                             if cancel_res.get("ok"):
                                 order.status = "CANCELED"
                                 order.finished_at = utcnow()
+                                # A cancelled-unfilled entry keeps its t-sl/t-tp conditionals unless
+                                # we remove them here (2026-12-15 #17).
+                                await cancel_entry_protection(settings, order)
                             else:
                                 order.status = "UNKNOWN"
                                 order.last_error_code = cancel_res.get("error_code")
@@ -251,9 +303,34 @@ class TradingOrchestrator:
                             # drawdown guard must not see "available" shrink just because margin is in use.
                             acct = await gate_client.get_account(settings)
                             eq = acct.get("equity")
+                            avail = acct.get("available")
                             if eq is not None and eq > 0:
                                 settings.account_equity_usdt = eq
                                 update_equity_peak(settings, eq)
+                            elif (
+                                eq is not None
+                                and avail is not None
+                                and avail > 0
+                                and not getattr(self, "_equity_unreliable_warned", False)
+                            ):
+                                # LIVE on 2026-12-14: `total`=7.4e-9 while `available`=10640.11
+                                # (single_currency / hedge account shape). equity = total + upnl
+                                # therefore ≈0 → every open sizes to 0 and is rejected. Surface it
+                                # instead of looking like "no signal".
+                                self._equity_unreliable_warned = True
+                                await notifier.emit(
+                                    event_key="ACCOUNT_EQUITY_UNRELIABLE",
+                                    level="P1",
+                                    title="账户权益读取异常（total≈0，available>0）",
+                                    message=(
+                                        f"equity={eq} available={avail}：账户可能处于非 classic 模式"
+                                        "（single_currency / 双向持仓）或资金不在合约账户；"
+                                        "开仓会因权益≈0 被拒，请到 Gate 核对账户模式与资金"
+                                    ),
+                                    dedupe_key="equity-unreliable",
+                                )
+                            if eq is not None and eq > 0:
+                                self._equity_unreliable_warned = False
                             state, ratio = evaluate_margin(settings, acct)
                             prev_state = bus.margin_state
                             bus.margin_state, bus.margin_ratio = state, ratio
@@ -286,9 +363,26 @@ class TradingOrchestrator:
                         bus.trading_ready = settings.execution_mode == "DRY_RUN"
                     await session.commit()
                 bus.gate_status = gate_client.status
-                bus.private_ws_status = "REST_RECONCILE"
-            except Exception:
+                # Don't claim "REST only" while the private feed is actually streaming: this line
+                # used to overwrite `CONNECTED` on every pass, so the dashboard could never show a
+                # healthy private WS (and nothing else re-set it).
+                if bus.private_ws_status != "CONNECTED":
+                    bus.private_ws_status = "REST_RECONCILE"
+            except Exception as exc:  # noqa: BLE001
+                # Fail closed *and* say so. This used to be a bare `except: trading_ready = False`:
+                # on 2026-12-14 the loop spun for ~40 minutes (no reconcile, opens blocked, an
+                # orphan position left unmanaged) and wrote nothing to the log.
                 bus.trading_ready = False
+                self._reconcile_errors = getattr(self, "_reconcile_errors", 0) + 1
+                if self._reconcile_errors <= 3 or self._reconcile_errors % 10 == 0:
+                    logging.getLogger(__name__).warning(
+                        "periodic reconcile loop failed (consecutive=%s): %s",
+                        self._reconcile_errors,
+                        exc,
+                        exc_info=self._reconcile_errors <= 3,
+                    )
+            else:
+                self._reconcile_errors = 0
             await asyncio.sleep(5 if bus.private_ws_status == "DEGRADED" else interval)
 
     @staticmethod
@@ -382,6 +476,7 @@ class TradingOrchestrator:
                 if cancel_res.get("ok"):
                     order.status = "CANCELED"
                     order.finished_at = utcnow()
+                    await cancel_entry_protection(settings, order)
                 else:
                     order.status = "UNKNOWN"
                     order.last_error_code = cancel_res.get("error_code")
@@ -623,7 +718,18 @@ class TradingOrchestrator:
             client_order_id = f"t-gat-{uuid.uuid4().hex[:18]}"
 
             meta = await gate_client.get_market_meta(st.symbol, settings=settings)
-            if meta.get("position_mode") == "dual_plus":
+            # Align BEFORE anything stores or sends them: Gate rejects an off-tick trigger
+            # (AUTO_INVALID_PARAM_TRIGGER_PRICE), and the local Position/hard stop must use exactly
+            # the price the exchange was given. Away from the market: a LONG stop floors, a LONG
+            # take-profit ceils (mirrored for SHORT).
+            tick = Decimal(str(meta.get("price_tick") or "0"))
+            stop_loss = align_trigger_price(stop_loss, tick, up=(side == "SHORT"))
+            take_profit = align_trigger_price(take_profit, tick, up=(side == "LONG"))
+            pos_mode = str(meta.get("position_mode") or "unknown")
+            # Fail closed on ANY non-single account mode. The old check was `== "dual_plus"` against
+            # a value `get_market_meta` hard-coded to "single", so it could never fire; on 2026-12-14
+            # the LIVE account turned out to be hedge mode (`position_mode: "dual"`).
+            if pos_mode != "single":
                 session.add(
                     AuditLog(
                         strategy_id=st.id,
@@ -634,7 +740,7 @@ class TradingOrchestrator:
                         risk_approved=False,
                         risk_reason="POSITION_MODE_UNSUPPORTED",
                         final_action="RISK_REJECTED",
-                        position_mode_snapshot="dual_plus",
+                        position_mode_snapshot=pos_mode,
                         run_id=event.run_id,
                     )
                 )
@@ -887,6 +993,15 @@ class TradingOrchestrator:
                     funding=funding,
                     custom_prompt=st.custom_prompt,
                     allow_mock=allow_mock,
+                    # Without this the model judged "overbought, do not chase" — the exact opposite
+                    # of what an RSI_REVERSAL SHORT is for.
+                    signal_context={
+                        "symbol": st.symbol,
+                        "timeframe": st.timeframe,
+                        "strategy_type": st.strategy_type,
+                        "signal": direction,
+                        "signal_reason": (event.snapshot or {}).get("reason"),
+                    },
                 )
                 self._ai_last_by_symbol[st.symbol] = time.time()
                 self._consume_ai_budget(settings, ai_result)

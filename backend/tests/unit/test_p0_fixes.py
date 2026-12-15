@@ -306,6 +306,194 @@ async def _total_notional_cap() -> None:
         assert res.details and "max_total_notional" in res.details
 
 
+async def _position_cap_clamps_instead_of_rejecting() -> None:
+    """Risk-sized notional above the per-position cap shrinks to the cap (does not reject).
+
+    With equity 1000, risk 1% and a 2% stop the risk formula asks for 5 x 100 = 500 USDT, while
+    max_position_notional_pct=0.25 allows 250. The old code returned EXPOSURE_EXCEEDED, making the
+    cap a minimum-size requirement; on 2026-12-15 TESTNET that rejected every signal for an hour.
+    """
+    async with env(account_equity_usdt=Decimal("1000"), max_position_notional_pct=Decimal("0.25")) as (
+        s,
+        settings,
+        _,
+    ):
+        res = await _evaluate(s, settings, "t-clamp", risk_per_trade_pct=Decimal("0.01"))
+
+        assert res.approved, res
+        assert res.quantity == Decimal("2"), res.quantity  # floor(250 / 100)
+        assert res.details and res.details["notional"] == "200"
+
+
+async def _position_cap_clamp_below_min_qty_still_rejects() -> None:
+    async with env(account_equity_usdt=Decimal("1000"), max_position_notional_pct=Decimal("0.01")) as (
+        s,
+        settings,
+        _,
+    ):
+        res = await _evaluate(s, settings, "t-clamp-too-small", risk_per_trade_pct=Decimal("0.01"))
+
+        assert not res.approved and res.reason == "EXPOSURE_EXCEEDED", res
+        assert res.details and res.details["clamped_qty"] == "0"
+
+
+async def _position_cap_counts_existing_symbol_exposure() -> None:
+    """The per-position cap must subtract what the symbol already holds.
+
+    On 2026-12-15 two 56-contract entries (each inside the 250 USDT cap) became a 112-contract
+    position = 49% of equity; the check only looked at the new order.
+    """
+    async with env(account_equity_usdt=Decimal("1000"), max_position_notional_pct=Decimal("0.25")) as (
+        s,
+        settings,
+        _,
+    ):
+        s.add(_long(symbol="ETH_USDT", quantity=Decimal("1"), entry_price=Decimal("100")))
+        await s.commit()
+
+        res = await _evaluate(s, settings, "t-held", risk_per_trade_pct=Decimal("0.01"))
+
+        assert res.approved, res
+        assert res.quantity == Decimal("1"), res.quantity  # headroom 150 / 100
+        assert res.details and res.details["notional"] == "100"
+
+
+async def _position_cap_headroom_exhausted_rejects() -> None:
+    async with env(account_equity_usdt=Decimal("1000"), max_position_notional_pct=Decimal("0.25")) as (
+        s,
+        settings,
+        _,
+    ):
+        s.add(_long(symbol="ETH_USDT", quantity=Decimal("3"), entry_price=Decimal("100")))
+        await s.commit()
+
+        res = await _evaluate(s, settings, "t-held-full", risk_per_trade_pct=Decimal("0.01"))
+
+        assert not res.approved and res.reason == "EXPOSURE_EXCEEDED", res
+        assert res.details and Decimal(res.details["held_notional"]) == Decimal("300")
+
+
+async def _fill_ingest_recovers_order_without_orders_channel() -> None:
+    """Order #19 (2026-12-15): three partial fills, no final orders-channel update.
+
+    `ingest_user_trades` now derives the order's filled quantity/status from TradeFill rows.
+    """
+    async with env() as (s, settings, Session):
+        s.add(
+            TradeOrder(
+                client_order_id="t-gat-partials",
+                symbol="BTC_USDT",
+                side="SELL",
+                status="UNKNOWN",
+                quantity=Decimal("56"),
+                exec_channel="GATE_API",
+                exchange_order_id="4242",
+            )
+        )
+        s.add(OrderIntent(client_order_id="t-gat-partials", symbol="BTC_USDT", side="SELL", status="ACKED"))
+        await s.commit()
+
+        for i, qty in enumerate(("13", "21", "22")):
+            await fill_ingest.ingest_user_trades(
+                [
+                    {
+                        "id": 7000 + i,
+                        "order_id": 4242,
+                        "contract": "BTC_USDT",
+                        "size": qty,
+                        "price": "44300.8",
+                        "fee": "0.01",
+                        "create_time_ms": int(time.time() * 1000),
+                    }
+                ]
+            )
+
+        async with Session() as chk:
+            o = await chk.scalar(
+                select(TradeOrder).where(TradeOrder.client_order_id == "t-gat-partials")
+            )
+            intent = await chk.scalar(
+                select(OrderIntent).where(OrderIntent.client_order_id == "t-gat-partials")
+            )
+            assert o.filled_quantity == Decimal("56"), o.filled_quantity
+            assert o.status == "FILLED", o.status
+            # the column is Numeric(18, 12); compare the rounded value
+            assert o.average_fill_price.quantize(Decimal("0.1")) == Decimal("44300.8")
+            assert intent.status == "FILLED"
+
+
+async def _fill_ingest_re_averages_position_entry_price() -> None:
+    """Position #9 (2026-12-15): #18 @44259.8 then #19 @44300.8 -> weighted 44280.3."""
+    async with env() as (s, settings, Session):
+        s.add(
+            _long(
+                symbol="BTC_USDT",
+                side="SHORT",
+                quantity=Decimal("56"),
+                entry_price=Decimal("44259.8"),
+                opened_at=utcnow() - timedelta(minutes=30),
+                execution_mode="DRY_RUN",
+            )
+        )
+        s.add(
+            TradeOrder(
+                client_order_id="t-gat-first",
+                symbol="BTC_USDT",
+                side="SELL",
+                status="FILLED",
+                quantity=Decimal("56"),
+                exec_channel="GATE_API",
+                exchange_order_id="A1",
+                execution_mode="DRY_RUN",
+            )
+        )
+        await s.commit()
+        await fill_ingest.ingest_user_trades(
+            [
+                {
+                    "id": 9101,
+                    "order_id": "A1",
+                    "contract": "BTC_USDT",
+                    "size": "56",
+                    "price": "44259.8",
+                    "fee": "0.01",
+                    "create_time_ms": int(time.time() * 1000),
+                }
+            ]
+        )
+        s.add(
+            TradeOrder(
+                client_order_id="t-gat-second",
+                symbol="BTC_USDT",
+                side="SELL",
+                status="UNKNOWN",
+                quantity=Decimal("56"),
+                exec_channel="GATE_API",
+                exchange_order_id="B1",
+                execution_mode="DRY_RUN",
+            )
+        )
+        await s.commit()
+        for i, qty in enumerate(("13", "21", "22")):
+            await fill_ingest.ingest_user_trades(
+                [
+                    {
+                        "id": 9200 + i,
+                        "order_id": "B1",
+                        "contract": "BTC_USDT",
+                        "size": qty,
+                        "price": "44300.8",
+                        "fee": "0.01",
+                        "create_time_ms": int(time.time() * 1000),
+                    }
+                ]
+            )
+
+        async with Session() as chk:
+            pos = await chk.scalar(select(Position).where(Position.symbol == "BTC_USDT"))
+            assert pos.entry_price.quantize(Decimal("0.1")) == Decimal("44280.3"), pos.entry_price
+
+
 async def _max_open_orders() -> None:
     async with env(max_open_orders=2) as (s, settings, _):
         for i in range(2):
@@ -733,6 +921,63 @@ async def _reconciler_detects_liquidation_from_history() -> None:
             assert p.status == "CLOSED" and p.close_reason == "LIQUIDATION"
             assert Decimal(p.realized_pnl) == Decimal("-30") and Decimal(p.exit_price) == Decimal("90")
         assert any(e["event_key"] == "POSITION_LIQUIDATED" and e["level"] == "P0" for e in emitted)
+
+
+async def _reconciler_does_not_double_book_a_close_we_already_booked() -> None:
+    """The exchange close row echoes OUR client order id; if we have it, the fill is booked.
+
+    Regression: on 2026-12-14 a manual close was booked as `t-man-…` and four seconds later the
+    reconciler booked the same close again as `t-xc-…`, doubling realized PnL and then tripping the
+    4-consecutive-loss pause.
+    """
+    async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        st = _strategy()
+        s.add(st)
+        await s.flush()
+        pos = _long(st.id, protection_order_id="p-sl")
+        s.add(pos)
+        s.add(
+            TradeOrder(
+                client_order_id="t-man-alreadybooked",
+                strategy_id=st.id,
+                symbol="BTC_USDT",
+                side="SELL",
+                quantity=Decimal("2"),
+                realized_pnl=Decimal("-5"),
+                execution_mode="TESTNET",
+                status="FILLED",
+            )
+        )
+        await s.commit()
+        pid = pos.id
+        hist = [
+            {
+                "time": time.time() + 10,
+                "side": "long",
+                "pnl": "-5",
+                "text": "t-man-alreadybooked",
+                "short_price": "98",
+            }
+        ]
+        with _patch_exchange(
+            positions=[], price_orders={"p-sl": {"status": "open"}}, history=hist
+        ):
+            result = await recon_mod.reconciler.run(trigger="PERIODIC")
+
+        assert result["ok"], result
+        assert [a["action"] for a in result["actions"]] == ["CLOSE_ALREADY_BOOKED"]
+        async with Session() as chk:
+            p = await chk.get(Position, pid)
+            assert p.status == "CLOSED" and p.close_reason
+            # The PnL of this close lives on the local order only — nothing was added to the
+            # position and no second `t-xc-…` order was created.
+            assert Decimal(str(p.realized_pnl or 0)) == Decimal("0")
+            rows = (
+                await chk.scalars(
+                    select(TradeOrder).where(TradeOrder.symbol == "BTC_USDT")
+                )
+            ).all()
+            assert [o.client_order_id for o in rows] == ["t-man-alreadybooked"]
 
 
 async def _reconciler_unexplained_missing_position_is_still_drift() -> None:
@@ -1434,6 +1679,12 @@ TESTS = [
     _drawdown_limit,
     _unrealised_loss_limit,
     _total_notional_cap,
+    _position_cap_clamps_instead_of_rejecting,
+    _position_cap_clamp_below_min_qty_still_rejects,
+    _position_cap_counts_existing_symbol_exposure,
+    _position_cap_headroom_exhausted_rejects,
+    _fill_ingest_recovers_order_without_orders_channel,
+    _fill_ingest_re_averages_position_entry_price,
     _max_open_orders,
     _margin_state_blocks_opens,
     _liq_level_blocks_opens,
@@ -1449,6 +1700,7 @@ TESTS = [
     _stop_monitor_local_take_profit,
     _backtest_reverse_exit_is_opt_in,
     _reconciler_books_exchange_take_profit,
+    _reconciler_does_not_double_book_a_close_we_already_booked,
     _reconciler_detects_liquidation_from_history,
     _reconciler_unexplained_missing_position_is_still_drift,
     _reconciler_syncs_quantity_after_direct_liq_reduce,
