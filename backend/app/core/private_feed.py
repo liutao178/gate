@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -24,6 +24,9 @@ class PrivateFeed:
         self._conn = None
         self._last_event_ms = 0
         self._debounce: dict[str, float] = {}
+        # Set when the execution mode changed under a live connection, so `conn.run()` stopping is
+        # treated as "reconnect with the new host", not as a failure of the feed task.
+        self._reconnect_requested = False
 
     async def start(self) -> None:
         if self._task and not self._task.done():
@@ -52,6 +55,11 @@ class PrivateFeed:
             except Exception:
                 pass
             self._conn = None
+
+    def _mark_alive(self) -> None:
+        self._last_event_ms = int(time.time() * 1000)
+        if bus.private_ws_status != "CONNECTED":
+            bus.private_ws_status = "CONNECTED"
 
     def _schedule_reconcile(self, symbol: str | None, reason: str) -> None:
         key = symbol or "*"
@@ -138,52 +146,42 @@ class PrivateFeed:
         conn = Connection(conf)
         self._conn = conn
 
-        def _extract_symbol(payload: Any) -> Optional[str]:
-            if isinstance(payload, dict):
-                return payload.get("contract") or payload.get("symbol")
-            if isinstance(payload, list) and payload:
-                first = payload[0]
-                if isinstance(first, dict):
-                    return first.get("contract") or first.get("symbol")
-            return None
-
-        def on_orders(_channel: Any, response: Any) -> None:
-            try:
-                self._last_event_ms = int(time.time() * 1000)
-                result = getattr(response, "result", None) or response
-                symbol = _extract_symbol(result)
-                self._schedule_ingest("orders", result)
-                self._schedule_reconcile(symbol, "orders")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("orders callback: %s", exc)
-
-        def on_positions(_channel: Any, response: Any) -> None:
-            try:
-                self._last_event_ms = int(time.time() * 1000)
-                result = getattr(response, "result", None) or response
-                symbol = _extract_symbol(result)
-                self._schedule_reconcile(symbol, "positions")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("positions callback: %s", exc)
-
-        def on_trades(_channel: Any, response: Any) -> None:
-            try:
-                self._last_event_ms = int(time.time() * 1000)
-                result = getattr(response, "result", None) or response
-                symbol = _extract_symbol(result)
-                self._schedule_ingest("usertrades", result)
-                self._schedule_reconcile(symbol, "usertrades")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("usertrades callback: %s", exc)
-
-        FuturesOrderChannel(conn, on_orders).subscribe(["!all"])
-        FuturesPositionsChannel(conn, on_positions).subscribe(["!all"])
-        FuturesUserTradesChannel(conn, on_trades).subscribe(["!all"])
+        cbs = build_callbacks(self)
+        FuturesOrderChannel(conn, cbs["orders"]).subscribe(["!all"])
+        FuturesPositionsChannel(conn, cbs["positions"]).subscribe(["!all"])
+        FuturesUserTradesChannel(conn, cbs["usertrades"]).subscribe(["!all"])
 
         bus.private_ws_status = "CONNECTING"
+        self._reconnect_requested = False
+
+        async def _watch_mode() -> None:
+            """TESTNET <-> LIVE swaps the host AND the keys. `conn.run()` never returns by itself,
+            so without this watcher the private feed stayed on the old account after a switch."""
+            while self._running:
+                await asyncio.sleep(5)
+                try:
+                    async with SessionLocal() as s:
+                        st = await get_system_settings(s)
+                except Exception:  # noqa: BLE001
+                    continue
+                mode = st.execution_mode
+                if mode == "DRY_RUN" or (mode != "LIVE") != test_net:
+                    logger.warning(
+                        "private WS host changed (test_net=%s, mode=%s); reconnecting", test_net, mode
+                    )
+                    self._reconnect_requested = True
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+
+        watcher = asyncio.create_task(_watch_mode(), name="private-ws-mode")
         try:
             await conn.run()
         except asyncio.CancelledError:
+            if self._reconnect_requested:
+                return
             raise
         except Exception as exc:  # noqa: BLE001
             bus.private_ws_status = "DEGRADED"
@@ -196,7 +194,82 @@ class PrivateFeed:
             )
             raise
         finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
             self._conn = None
+
+
+def _extract_symbol(payload: Any) -> Optional[str]:
+    if isinstance(payload, dict):
+        return payload.get("contract") or payload.get("symbol")
+    if isinstance(payload, list) and payload:
+        first = payload[0]
+        if isinstance(first, dict):
+            return first.get("contract") or first.get("symbol")
+    return None
+
+
+def _data_rows(result: Any) -> list[dict[str, Any]]:
+    """Only real payloads count; a subscribe ack (`{"status": "success"}`) carries no contract/id."""
+    rows = result if isinstance(result, list) else [result]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if _extract_symbol(row) is None and not (row.get("id") or row.get("order_id")):
+            continue
+        out.append(row)
+    return out
+
+
+def build_callbacks(feed: "PrivateFeed") -> dict[str, Any]:
+    """The three private-WS callbacks, deliberately `async def`.
+
+    `gate_ws` dispatches a *coroutine function* with `loop.create_task`, but a plain function with
+    `loop.run_in_executor` — i.e. on a worker thread, where `asyncio.create_task` raises
+    `RuntimeError: no running event loop`. The per-callback `try/except` swallowed that, so from the
+    day it was written the private feed ingested nothing and event-driven reconcile never fired;
+    the only symptom was a `RuntimeWarning: coroutine ... was never awaited` in stderr.
+
+    Keep them `async def`. `tests/unit/test_private_feed.py` pins that.
+    """
+
+    async def on_orders(_channel: Any, response: Any) -> None:
+        try:
+            feed._mark_alive()
+            result = getattr(response, "result", None) or response
+            if not _data_rows(result):
+                return
+            feed._schedule_ingest("orders", result)
+            feed._schedule_reconcile(_extract_symbol(result), "orders")
+        except Exception as exc:  # noqa: BLE001 - a callback must never kill the socket
+            logger.warning("orders callback failed: %s", exc)
+
+    async def on_positions(_channel: Any, response: Any) -> None:
+        try:
+            feed._mark_alive()
+            result = getattr(response, "result", None) or response
+            if not _data_rows(result):
+                return
+            feed._schedule_reconcile(_extract_symbol(result), "positions")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("positions callback failed: %s", exc)
+
+    async def on_trades(_channel: Any, response: Any) -> None:
+        try:
+            feed._mark_alive()
+            result = getattr(response, "result", None) or response
+            if not _data_rows(result):
+                return
+            feed._schedule_ingest("usertrades", result)
+            feed._schedule_reconcile(_extract_symbol(result), "usertrades")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("usertrades callback failed: %s", exc)
+
+    return {"orders": on_orders, "positions": on_positions, "usertrades": on_trades}
 
 
 private_feed = PrivateFeed()

@@ -247,6 +247,9 @@ def status_signature() -> tuple[Any, ...]:
         bus.ai_circuit_open,
         bus.open_blocked_stale_market,
         bus.market_source,
+        # Which symbol went stale, so the banner text updates when the culprit changes even though
+        # `market_source` stays "gate-ws-stale" the whole time.
+        tuple(bus.stale_symbols),
         # Warm-up flips and backfill completion are status changes an operator waits for:
         # without them the dashboard would show "预热中" until the next 5s frame at best.
         tuple(

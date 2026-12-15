@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 DEFAULT_SYMBOLS = ["BTC_USDT", "ETH_USDT", "SOL_USDT"]
 TF_TO_GATE = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h"}
+# Timeframes pushed over the WS candlestick channel. 4h is deliberately absent: it is rebuilt from
+# the ticker stream plus the boot backfill, so subscribing to it would only add traffic.
+WS_CANDLE_TFS = ("5m", "15m", "1h")
 
 # A strategy needs this many bars before `_evaluate_strategies` will run it (indicators need ~40).
 NEEDED_BARS = 40
@@ -51,6 +54,18 @@ def _positive_decimal(value: Any) -> Optional[Decimal]:
     return parsed if parsed > 0 else None
 
 
+def _candle_subscriptions(symbols: list[str]) -> list[list[str]]:
+    """`futures.candlesticks` wants ONE `[interval, contract]` pair per subscribe frame.
+
+    Sending `[[interval, contract]]` (a list of one pair) is answered with
+    `error: {code: 1, message: "request payload does not follow ..."}`, not an exception — so the
+    shape is pinned here and covered by a unit test. Verified against Gate testnet on 2026-12-13:
+    `["15m", "ETH_USDT"]` -> `{"status": "success"}` plus an update every 2s; the nested form only
+    ever produced the error.
+    """
+    return [[tf, sym] for sym in symbols for tf in WS_CANDLE_TFS]
+
+
 class MarketFeed:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
@@ -76,11 +91,16 @@ class MarketFeed:
         self._ws_started_at = 0.0
         self._ws_next_attempt_ts = 0.0
         self._ws_error: Optional[str] = None
+        # Which WS host the current task was started for (TESTNET vs LIVE). Used to detect a mode
+        # change at runtime and rebuild the connection + price buffers.
+        self._ws_test_net: Optional[bool] = None
         # Boot history backfill: runs once, then again on demand to fill a WS gap.
         self._backfill_done = False
         self._gap_fill_requested = False
         self._backfill_alerted = False
         self._last_rest_tick = 0.0
+        # Log a rejected candlestick subscription once per connection rather than every retry.
+        self._candle_error_logged = False
         self._last_use_ws: Optional[bool] = None
 
     # How many past bars to synthesise per symbol/timeframe in mock mode.
@@ -199,8 +219,18 @@ class MarketFeed:
                     self._last_use_ws = use_ws
 
                     if use_ws:
+                        test_net = settings.execution_mode != "LIVE"
+                        if self._ws_test_net is not None and self._ws_test_net != test_net:
+                            # TESTNET <-> LIVE changes the WS host (and the whole price series).
+                            # `_ensure_ws` refuses to restart a live task, so without this the feed
+                            # stayed on testnet while REST orders went to LIVE — the strategy would
+                            # trade live on testnet prices.
+                            await self._stop_ws()
+                            self._reset_market_buffers("testnet <-> live")
+                            self._ws_next_attempt_ts = 0.0
+                        self._ws_test_net = test_net
                         await self._ensure_ws(
-                            test_net=settings.execution_mode != "LIVE",
+                            test_net=test_net,
                             symbols=symbols[:8],
                         )
                         # WS dead (or never delivered) >30s → REST poll fallback.
@@ -208,7 +238,8 @@ class MarketFeed:
                             await self._enter_degraded(settings, symbols[:8])
                         else:
                             await self._leave_degraded()
-                        self._refresh_market_state(max_age, symbols[:8])
+                        tradeable = await self._tradeable_symbols(session)
+                        self._refresh_market_state(max_age, symbols[:8], tradeable)
                         await self._evaluate_strategies(session)
                     else:
                         if self._ws_mode_active:
@@ -292,7 +323,26 @@ class MarketFeed:
             dedupe_key="ws-recovered",
         )
 
-    def _refresh_market_state(self, max_age_ms: int, symbols: list[str]) -> None:
+    async def _tradeable_symbols(self, session) -> set[str]:
+        """Symbols a NEW entry could happen on: whatever the RUNNING strategies trade.
+
+        Only these are allowed to close the global open gate. A tracked symbol nobody trades can
+        tick once every ~15s (SOL_USDT on Gate testnet) and, against a 3s freshness window, that
+        used to shut the gate for BTC/ETH while the WS was perfectly healthy — and the dashboard
+        then blamed the socket ("WS 无数据"), sending the operator after the wrong thing.
+
+        Deliberately uncached: `_run` already queries the settings each iteration, the set is what
+        "may open" means (a stale cache would briefly fail *open* right after a strategy starts),
+        and SQLite answers this in microseconds.
+        """
+        rows = await session.scalars(
+            select(Strategy.symbol).where(Strategy.status == "RUNNING", Strategy.archived.is_(False))
+        )
+        return {str(s) for s in rows.all() if s}
+
+    def _refresh_market_state(
+        self, max_age_ms: int, symbols: list[str], tradeable: Optional[set[str]] = None
+    ) -> None:
         """Classify the feed and decide whether NEW opens are allowed.
 
         Two separate questions, deliberately answered conservatively:
@@ -300,17 +350,23 @@ class MarketFeed:
         * may we open?                  -> also requires a live WS. Fresh REST prices keep stops
           and the UI honest, but they do not re-open the gate (fail-closed).
 
-        Only the symbols the feed is currently tracking are considered: a symbol dropped from
-        `allowed_symbols` would otherwise keep a forever-stale timestamp and block opens until restart.
+        `tradeable` narrows the freshness requirement to the symbols we could actually open on
+        (`_tradeable_symbols`). `None` keeps the old behaviour of requiring every tracked symbol,
+        which is what the unit tests and any direct caller get.
+
+        Symbols tracked only for the dashboard are still allowed to be sparse: blocking every
+        entry because one illiquid contract quotes every 15s is not fail-closed, it is just broken.
         """
         now = int(time.time() * 1000)
-        price_fresh = bool(self._last_price_ok_ms) and now - self._last_price_ok_ms <= max_age_ms
-        if price_fresh:
-            for sym in symbols:
-                ts = bus.price_ts_ms.get(sym)
-                if ts is None or now - ts > max_age_ms:
-                    price_fresh = False
-                    break
+        feed_ok = bool(self._last_price_ok_ms) and now - self._last_price_ok_ms <= max_age_ms
+        required = symbols if tradeable is None else [s for s in symbols if s in tradeable]
+        stale = [
+            sym
+            for sym in required
+            if (ts := bus.price_ts_ms.get(sym)) is None or now - ts > max_age_ms
+        ]
+        price_fresh = feed_ok and not stale
+        bus.stale_symbols = [] if price_fresh else stale
         if price_fresh:
             bus.market_source = "gate-rest" if self._rest_fallback else "gate-ws"
         elif self._rest_fallback:
@@ -519,6 +575,14 @@ class MarketFeed:
 
                 def on_candle(_channel: Any, response: Any) -> None:
                     try:
+                        err = getattr(response, "error", None)
+                        if err is not None:
+                            # The subscribe acknowledgement carries the server's complaint; without
+                            # this branch a malformed payload looks exactly like a quiet market.
+                            if not self._candle_error_logged:
+                                self._candle_error_logged = True
+                                logger.error("candlestick subscription rejected: %s", err)
+                            return
                         result = getattr(response, "result", None) or response
                         rows = result if isinstance(result, list) else [result]
                         for row in rows:
@@ -552,6 +616,7 @@ class MarketFeed:
                             # The ticker path also maintains this bar; hand it the real volume so the
                             # next tick does not publish a bar without one.
                             self._apply_candle_volume(key, candle["ts"], candle["volume"])
+                            self._candle_error_logged = False
                             bus.set_price(
                                 symbol,
                                 Decimal(str(candle["close"])),
@@ -566,20 +631,12 @@ class MarketFeed:
                 ticker_ch.subscribe(symbols)
 
                 candle_ch = FuturesCandlesticksChannel(conn, on_candle)
-                payloads = []
-                for sym in symbols:
-                    for tf in ("15m", "5m", "1h"):
-                        payloads.append([tf, sym])
-                # gate-ws subscribe accepts list of contracts for ticker;
-                # candlesticks typically one interval+contract per subscribe call
-                for p in payloads:
-                    try:
-                        candle_ch.subscribe([p])
-                    except Exception:
-                        try:
-                            candle_ch.subscribe(p)
-                        except Exception:
-                            pass
+                # `subscribe()` only enqueues a frame — it never raises, and the server's rejection
+                # arrives as a normal message. Sending the wrong shape therefore failed silently for
+                # the whole life of the process: every bar created after boot had volume 0 because
+                # no candlestick ever reached `_apply_candle_volume`.
+                for payload in _candle_subscriptions(symbols):
+                    candle_ch.subscribe(payload)
 
                 bus.market_source = "gate-ws"
                 self._ws_error = None

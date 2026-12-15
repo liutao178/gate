@@ -12,6 +12,7 @@ Two silent-failure classes are covered here:
 
 from __future__ import annotations
 
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -235,6 +236,93 @@ def test_ws_error_is_surfaced_in_the_source_label(feed):
 
     assert bus.market_source == "gate-ws-error"
     assert bus.open_blocked_stale_market is True
+
+
+# ------------------------------------------------------------ freshness scope
+# Regression: a symbol tracked only for the dashboard quotes every ~15s on Gate testnet. Requiring
+# every tracked symbol to be fresh (<3s) closed the gate for the symbols we actually trade, and the
+# dashboard blamed the WS. `tradeable` narrows the requirement to what we could open on.
+
+
+def _stale(symbol: str, *, age_ms: int = 30_000) -> None:
+    bus.set_price(symbol, Decimal("100"), Decimal("100"))
+    bus.price_ts_ms[symbol] = int(time.time() * 1000) - age_ms
+
+
+def test_a_quiet_symbol_with_no_strategy_cannot_close_the_gate(feed):
+    bus.set_price("BTC_USDT", Decimal("100"), Decimal("100"))
+    _stale("SOL_USDT")
+    feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
+
+    feed._refresh_market_state(5000, ["BTC_USDT", "SOL_USDT"], {"BTC_USDT"})
+
+    assert bus.open_blocked_stale_market is False
+    assert bus.market_source == "gate-ws"
+    assert bus.stale_symbols == []
+
+
+def test_a_stale_symbol_we_do_trade_still_blocks_everything(feed):
+    bus.set_price("BTC_USDT", Decimal("100"), Decimal("100"))
+    _stale("SOL_USDT")
+    feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
+
+    feed._refresh_market_state(5000, ["BTC_USDT", "SOL_USDT"], {"SOL_USDT"})
+
+    assert bus.open_blocked_stale_market is True
+    assert bus.market_source == "gate-ws-stale"
+    # Named, so the banner can say which symbol instead of blaming the socket.
+    assert bus.stale_symbols == ["SOL_USDT"]
+
+
+def test_no_running_strategy_leaves_the_gate_to_the_feed(feed):
+    bus.set_price("BTC_USDT", Decimal("100"), Decimal("100"))
+    _stale("SOL_USDT")
+    feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
+
+    feed._refresh_market_state(5000, ["BTC_USDT", "SOL_USDT"], set())
+
+    # Nothing can open, so no symbol is "required". A dead feed must still close the gate.
+    assert bus.open_blocked_stale_market is False
+    feed._last_price_ok_ms = 0
+    feed._refresh_market_state(5000, ["BTC_USDT", "SOL_USDT"], set())
+    assert bus.open_blocked_stale_market is True
+
+
+def test_without_tradeable_the_old_all_symbols_rule_applies(feed):
+    """Direct callers (and the other tests here) keep the strict, unscoped behaviour."""
+    bus.set_price("BTC_USDT", Decimal("100"), Decimal("100"))
+    _stale("SOL_USDT")
+    feed._last_price_ok_ms = bus.price_ts_ms["BTC_USDT"]
+
+    feed._refresh_market_state(5000, ["BTC_USDT", "SOL_USDT"])
+
+    assert bus.open_blocked_stale_market is True
+    assert bus.stale_symbols == ["SOL_USDT"]
+
+
+# ------------------------------------------------------- WS candlestick subscribe shape
+# Regression: the feed sent `[[interval, contract]]`; Gate answers that with
+# `error: {code: 1, message: "request payload does not follow ..."}`. `subscribe()` only enqueues a
+# frame, so nothing raised and the candlestick channel never delivered a single bar — every bar
+# built after boot carried volume 0 while `volume_ma` (backfilled) looked normal.
+
+
+def test_candle_subscriptions_send_one_pair_per_frame():
+    payloads = mf_mod._candle_subscriptions(["ETH_USDT", "BTC_USDT"])
+
+    assert payloads, "no subscriptions built"
+    for payload in payloads:
+        assert isinstance(payload, list)
+        assert len(payload) == 2, f"server rejects nested/odd payloads: {payload!r}"
+        assert payload[0] in mf_mod.WS_CANDLE_TFS
+        assert payload[1] in {"ETH_USDT", "BTC_USDT"}
+
+
+def test_candle_subscriptions_cover_every_ws_timeframe_and_symbol():
+    payloads = mf_mod._candle_subscriptions(["ETH_USDT", "BTC_USDT"])
+
+    assert len(payloads) == len(mf_mod.WS_CANDLE_TFS) * 2
+    assert ("4h" not in {p[0] for p in payloads}), "4h is ticker/backfill only by design"
 
 
 async def test_degradation_alerts_once_and_recovery_requests_a_gap_fill(feed, monkeypatch):

@@ -101,6 +101,10 @@ class SharedStateBus:
         self.reconcile_heartbeat_ms: int = 0
         self.watchdog_heartbeat_ms: int = 0
         self.market_source: str = "mock"
+        # Tracked symbols whose quote is older than `max_market_data_age_ms`, but only among the
+        # ones we could actually open on. Listed so the dashboard can name the culprit instead of
+        # blaming the socket (see `market_feed._refresh_market_state`).
+        self.stale_symbols: list[str] = []
         self.feed_latency_ms: float = 0.0
         self.private_ws_status: str = "DISABLED"
         self.boot_stage: str = "BOOTING"
@@ -239,6 +243,7 @@ class SharedStateBus:
             "boot_stage": self.boot_stage,
             "trading_ready": self.trading_ready,
             "market_source": self.market_source,
+            "stale_symbols": list(self.stale_symbols),
             "kline_progress": {k: dict(v) for k, v in self.kline_progress.items()},
             "kline_backfill": dict(self.kline_backfill),
             "feed_latency_ms": self.feed_latency_ms,

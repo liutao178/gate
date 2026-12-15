@@ -120,19 +120,28 @@ function Shell() {
   // Feed health, spelled out: "Gate WS" used to be shown even after the feed had fallen back to
   // REST polling or gone stale, which hid the degradation entirely.
   const source = String(overview?.channels?.market_source || (overview?.mock_market ? "mock" : ""));
+  // The gap used to be named after the socket. A single thinly-traded contract (SOL_USDT quotes
+  // every ~15s on testnet) closed the gate for every symbol while the WS was healthy, so the
+  // banner said "WS 无数据" and sent the operator to look at the wrong thing.
+  const staleSymbols: string[] = (overview?.channels?.stale_symbols as string[]) || [];
   const sourceLabels: Record<string, [string, string]> = {
     mock: ["Mock", "default"],
     "gate-ws": ["Gate WS", "default"],
     "gate-rest": ["REST 兑底 · 禁开仓", "warning"],
-    "gate-ws-stale": ["WS 无数据 · 禁开仓", "error"],
-    "gate-rest-stale": ["行情过期 · 禁开仓", "error"],
+    "gate-ws-stale": ["行情过期 · 禁开仓", "error"],
+    "gate-rest-stale": ["REST 兑底 · 行情过期 · 禁开仓", "error"],
     "gate-ws-error": ["WS 不可用 · 禁开仓", "error"],
     "gate-ws-reconnect": ["WS 重连中", "warning"],
   };
-  const [marketSourceLabel, marketSourceColor] = sourceLabels[source] || [
+  const [marketSourceBase, marketSourceColor] = sourceLabels[source] || [
     overview?.mock_market ? "Mock" : "Gate WS",
     "default",
   ];
+  // Name the symbol when we know it; the label alone cannot tell "feed dead" from "SOL is quiet".
+  const marketSourceLabel =
+    staleSymbols.length > 0 && marketSourceBase.includes("禁开仓")
+      ? `${marketSourceBase}（${staleSymbols.join("/")}）`
+      : marketSourceBase;
   // `liq_maintenance_rate_assumed` is a static config while Gate charges a tiered rate. When the
   // exchange's real rate overtakes it, pre-open liquidation-distance estimates get optimistic.
   const rateAssumed = Number(overview?.channels?.liq_rate_assumed ?? 0);
