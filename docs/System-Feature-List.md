@@ -386,7 +386,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ```
 
 - ✅ 每 symbol 串行（`symbol_locks`）；所有分支写 `audit_logs`；编排器内部异常落审计 `ORCH_ERROR:<类型>`。
-- ✅ `_handle_event` 已按阶段拆分（行为不变）：入口 403 行负责 STOP 分流 / 取信号 / 各早退分支，`_apply_ai_filter` 负责 AI 预算/节流/并发/judge，`_execute_entry` 负责意图落库→下单→成交/ACK/失败结算；新增阶段继续"只移动、不顺手改逻辑"。
+- ✅ `_handle_event` 负责 STOP 分流、信号和风控检查、意图落库；`_apply_ai_filter` 负责 AI 研判。`_execute_entry` 获得对账锁后复核执行模式、急停等开关，`_submit_entry` 发单，`_settle_entry` 合并响应与已收到的私有 WS 状态。
 
 ### 9.2 订单形态
 
@@ -413,7 +413,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 
 | 结果 | 处理 |
 | --- | --- |
-| 即时成交（或 DRY_RUN） | 订单 `FILLED` + `TradeFill` + `Position(OPEN)` + `PositionStop(ACTIVE)` + 硬止损 + 立即对账 |
+| 即时成交（或 DRY_RUN） | 订单 `FILLED` + `Position(OPEN)` + `PositionStop(ACTIVE)` + 硬止损 + 立即对账；仅 `DRY_RUN` 写模拟 `TradeFill` |
 | 挂单未成交 | 订单 `ACKNOWLEDGED`，启动超时撤单（`open_limit_timeout_seconds` 默认 15s）；不建 Position；迟到成交由对账接管（§12） |
 | 失败/拒绝 | 订单 `REJECTED`/`UNKNOWN`，意图 `FAILED`/`UNKNOWN`，移除临时止损；`UNKNOWN` 意图阻断后续开仓 |
 
@@ -439,6 +439,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 | --- | --- | --- |
 | `close_position_market` | ✅ | 统一市价 reduce-only 平仓；渠道：`LOCAL_STOP / LOCAL_TP / MANUAL_CLOSE / SIGNAL_EXIT / UNPROTECTED_TIMEOUT / NEWS_INTEL / EXCHANGE_PROTECTION / KILL_SWITCH / MARGIN_REDUCE`（另有 `AUTO_FLATTEN` 订单通道） |
 | `reduce_position_market` | ✅ | 部分减仓（NewsIntel reduce、强平降仓复用） |
+| 市价全平入账 | ✅ | 发单前提交平仓意图、订单及 `CLOSING` 状态，网络请求期间不占用 SQLite 写锁。对账跳过正在平仓的仓位。通过成交编号去重，先到的手续费随平仓结算，迟到的手续费按平仓订单号更新订单、仓位和策略；交易所净盈亏不重复扣费。 |
 | `finalize_close` | ✅ | 统一计算并写入已实现盈亏（`TradeOrder/Position/Strategy`）：价差×数量×合约乘数 − 平仓手续费 − 开仓手续费按比例 + 资金费净额（全平时汇总，失败按 0）；全平且盈利 `win_trades += 1`；DRY_RUN 同步模拟权益 |
 | 交易所侧平仓 | ✅🧪 | 直接用 `position_close.pnl` |
 | 残留条件单撤销 | ✅🧪 | 平仓后撤交易所残留止损/止盈（触发的那张除外）；失败 P1 `RESIDUAL_PROTECTION_ORDER` |
@@ -459,6 +460,8 @@ qty         = floor(raw_qty / qty_step) × qty_step
 
 ### 12.2 对账内容（非 DRY_RUN）
 
+开仓发单至保护单信息提交期间，事件和周期对账等待同一把进程内锁，释放后再读取交易所快照。对账任务内的告警在事务成功提交并释放锁后发送，避免另开 SQLite 写事务等待自身。
+
 1. ✅ **意图**：非终态意图匹配交易所挂单 → `ACKED`；不匹配且已发送 → `UNKNOWN`（阻断开仓）。
 2. ✅🧪 **本地有仓、交易所无仓**：先查条件单状态与 `position_close` 历史；能解释（止盈/止损/强平/ADL）则置 `CLOSED`、回写 PnL、撤另一张条件单，强平/ADL 发 P0；无法解释才记漂移、置 `RECONCILIATION_REQUIRED`、策略置 PAUSED、P0 `RECONCILE_DRIFT`。
 3. ✅ **数量不一致（`QTY_SYNC`）**：以交易所为准修正本地数量，`stop_version+1`（直接降仓后依赖此项校正）。
@@ -473,7 +476,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 
 - ✅🧪 订阅 `futures.orders / usertrades / positions`（测试网新地址）；DRY_RUN/mock 关闭；无 Key 显示 `NO_CREDENTIALS`；断线 P1 并重连。
 - ✅ `orders` → 更新订单状态/成交量/均价/意图（交易所 `finished` 为权威，可纠正本地误标）。
-- ✅ `usertrades` → 按 `gt-{id}` 去重写 `trade_fills`，累加手续费；系统平仓单手续费从已记 PnL 扣除。
+- ✅ `usertrades` → 按 `gt-{id}` 去重写 `trade_fills`，累加手续费；系统平仓单手续费从已记 PnL 扣除。REST 返回的是订单累计量，不重复写成逐笔成交。迟到的部分成交不降低已确认的累计量；若私有 WS 缺失，订单可已成交但没有对应逐笔明细。
 - ✅ 非系统订单（`text` 非 `t-`）忽略；入账与对账并行触发。
 - ⚠️ 强平降仓（`t-lqx-`）成交经 `fill_ingest` 的处理尚未单独核对。
 

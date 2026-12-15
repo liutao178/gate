@@ -1,7 +1,28 @@
 """Unit checks for RiskGuard reject codes and AI clamp helpers."""
 
-from app.core.openai_agent import _clamp_decision
+from decimal import Decimal
+
+import pytest
+
+from app.core.openai_agent import _clamp_decision, _stop_constraints
+from app.models import SystemSetting
 from app.schemas import AgentDecisionSchema
+
+
+def test_stop_constraints_use_inward_rounding_and_configured_limits():
+    settings = SystemSetting()
+    limits = _stop_constraints(settings, {"close": 45438.5, "atr": 1243.042857142858})
+    assert limits["adjusted_sl_atr_range"] == [1.0, 1.8277]
+    settings.min_stop_distance_pct = Decimal("0.004")
+    settings.max_stop_distance_pct = Decimal("0.009")
+    limits = _stop_constraints(settings, {"close": 100, "atr": 0.3})
+    assert limits["adjusted_sl_atr_range"] == [1.3334, 2.5]
+
+
+@pytest.mark.parametrize("atr", [None, 0, -1, "NaN", 0.01, 6])
+def test_unavailable_or_infeasible_stop_range(atr):
+    limits = _stop_constraints(SystemSetting(), {"close": 100, "atr": atr})
+    assert limits["adjusted_sl_atr_range"] is None
 
 
 def test_clamp_sl_tp():

@@ -27,6 +27,13 @@ class RiskDecision:
     leverage: Decimal | None = None  # set when RiskGuard lowered the requested leverage (docs §23.5)
 
 
+def stop_distance_limits(settings: SystemSetting) -> tuple[Decimal, Decimal]:
+    return (
+        Decimal(getattr(settings, "min_stop_distance_pct", None) or "0.003"),
+        Decimal(getattr(settings, "max_stop_distance_pct", None) or "0.05"),
+    )
+
+
 class RiskGuard:
     """Fixed check order (v1.0.8):
 
@@ -200,8 +207,7 @@ class RiskGuard:
             return RiskDecision(False, "STOP_INVALID")
 
         stop_distance_pct = abs(entry_price - stop_loss) / entry_price
-        min_stop = Decimal(getattr(settings, "min_stop_distance_pct", None) or "0.003")
-        max_stop = Decimal(getattr(settings, "max_stop_distance_pct", None) or "0.05")
+        min_stop, max_stop = stop_distance_limits(settings)
         if stop_distance_pct < min_stop or stop_distance_pct > max_stop:
             return RiskDecision(
                 False,

@@ -92,6 +92,8 @@ class SharedStateBus:
         self.klines: Dict[str, Deque[dict]] = defaultdict(lambda: deque(maxlen=500))
         self.hard_stops: Dict[int, HardStop] = {}
         self.symbol_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.entry_reconcile_lock = asyncio.Lock()
+        self.fill_ingest_lock = asyncio.Lock()
         # A fresh Queue is built on every reset: asyncio primitives bind to the loop that first
         # awaits them, and reusing one across pytest-asyncio's per-test loops raises RuntimeError.
         self.event_queue: asyncio.Queue[MarketEvent] = asyncio.Queue(maxsize=self._queue_maxsize)

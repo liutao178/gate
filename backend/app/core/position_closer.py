@@ -300,6 +300,9 @@ async def finalize_close(
             risk_reason=f"{reason} pnl={pnl:.4f}"[:256],
             indicators_snapshot={
                 "position_id": pos.id,
+                "close_client_order_id": order.client_order_id,
+                "close_fee": str(fee),
+                "exchange_net_pnl": pnl_override is not None,
                 "entry_price": str(pos.entry_price),
                 "exit_price": str(exit_d),
                 "quantity": str(qty),
@@ -362,7 +365,7 @@ async def close_position_market(
     exit_hint: Optional[Decimal] = None,
     id_prefix: str = "t-cl",
 ) -> dict[str, Any]:
-    """Reduce-only market close of the whole position + bookkeeping. Caller holds the close lock & commits."""
+    """Persist the close before sending, then commit settlement under the caller's close lock."""
     qty = Decimal(str(pos.quantity))
     close_side = "SELL" if pos.side == "LONG" else "BUY"
     cid = f"{id_prefix}-{uuid.uuid4().hex[:16]}"
@@ -396,7 +399,7 @@ async def close_position_market(
     )
     session.add(intent)
     session.add(order)
-    await session.flush()
+    await session.commit()
 
     try:
         result = await gate_client.close_position(
@@ -417,16 +420,22 @@ async def close_position_market(
             await _check_close_slippage(
                 settings, pos, exit_price, Decimal(str(exit_hint)) if exit_hint else _fallback_price(pos)
             )
-        order.status = "FILLED"
-        order.finished_at = utcnow()
-        order.exchange_order_id = result.get("exchange_order_id")
-        order.average_fill_price = exit_price
-        order.filled_quantity = qty
-        intent.status = "FILLED"
-        intent.exchange_order_id = order.exchange_order_id
-        pnl = await finalize_close(
-            session, settings, pos, exit_price=exit_price, reason=reason, order=order, channel=channel
-        )
+        async with bus.fill_ingest_lock:
+            await session.refresh(order)
+            await session.refresh(intent)
+            with session.no_autoflush:
+                order.status = "FILLED"
+                order.finished_at = order.finished_at or utcnow()
+                order.exchange_order_id = result.get("exchange_order_id") or order.exchange_order_id
+                order.average_fill_price = exit_price
+                order.filled_quantity = qty
+                intent.status = "FILLED"
+                intent.exchange_order_id = order.exchange_order_id
+                pnl = await finalize_close(
+                    session, settings, pos, exit_price=exit_price, reason=reason, order=order,
+                    channel=channel, fee=Decimal(str(order.fee_amount or 0)),
+                )
+            await session.commit()
         return {"ok": True, "pnl": pnl, "exit_price": exit_price, "order": order, "result": result}
 
     order.status = "UNKNOWN"

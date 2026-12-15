@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Optional
 
@@ -21,6 +22,7 @@ class Notifier:
 
     def __init__(self) -> None:
         self._last_sent: dict[str, float] = {}
+        self._deferred: dict[asyncio.Task, list[dict[str, Any]]] = {}
         self._daily_task: Optional[asyncio.Task] = None
         self._running = False
 
@@ -39,6 +41,24 @@ class Notifier:
             except asyncio.CancelledError:
                 pass
 
+    @asynccontextmanager
+    async def defer_until_commit(self):
+        """Deliver this task's alerts only after its SQLite write transaction succeeds."""
+        task = asyncio.current_task()
+        if task is None or task in self._deferred:
+            yield
+            return
+        pending = self._deferred[task] = []
+        try:
+            yield
+        finally:
+            del self._deferred[task]
+        for alert in pending:
+            try:
+                await self.emit(**alert)
+            except Exception:
+                logger.exception("Failed to deliver committed alert %s", alert["event_key"])
+
     async def emit(
         self,
         *,
@@ -49,6 +69,11 @@ class Notifier:
         dedupe_key: str | None = None,
         payload: dict[str, Any] | None = None,
     ) -> None:
+        pending = self._deferred.get(asyncio.current_task())
+        if pending is not None:
+            pending.append(dict(event_key=event_key, level=level, title=title, message=message,
+                                dedupe_key=dedupe_key, payload=payload))
+            return
         key = dedupe_key or event_key
         silence = 300
         webhook: str | None = None

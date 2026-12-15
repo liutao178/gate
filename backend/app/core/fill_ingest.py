@@ -1,8 +1,8 @@
 """Ingest Gate private-WS `futures.orders` / `futures.usertrades` into TradeOrder / TradeFill / OrderIntent.
 
 The Reconciler only compares positions; without this module a LIMIT order that fills (or is cancelled /
-partially filled) *after* the REST ack would stay ACKNOWLEDGED/UNKNOWN forever and `trade_fills` would only
-ever contain the synthetic fill written at placement time.
+partially filled) *after* the REST ack would stay ACKNOWLEDGED/UNKNOWN forever. Only exchange trade IDs
+identify individual fills; REST supplies cumulative order totals, not additional executions.
 
 Payload field names follow Gate v4 WS (orders: id,text,contract,size,left,fill_price,status,finish_as;
 usertrades: id,order_id,contract,size,price,fee,create_time_ms). They are read defensively — unknown/missing
@@ -20,8 +20,9 @@ from sqlalchemy import or_, select
 from app.core.clock import utcfromtimestamp, utcnow
 from app.core.gate_client import GateClient
 from app.core.position_closer import CLOSE_CHANNELS
+from app.core.shared_bus import bus
 from app.database import SessionLocal
-from app.models import OrderIntent, Position, Strategy, TradeFill, TradeOrder
+from app.models import AuditLog, OrderIntent, Position, Strategy, TradeFill, TradeOrder
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal("0")
@@ -89,7 +90,7 @@ async def ingest_orders(rows: Any) -> int:
     data = normalize_rows(rows)
     if not data:
         return 0
-    async with SessionLocal() as session:
+    async with bus.fill_ingest_lock, SessionLocal() as session:
         for row in data:
             symbol = row.get("contract") or row.get("symbol")
             oid = row.get("id") or row.get("order_id")
@@ -106,10 +107,10 @@ async def ingest_orders(rows: Any) -> int:
 
             if oid and not order.exchange_order_id:
                 order.exchange_order_id = str(oid)
-            if size > 0:
+            if size > 0 and filled >= _dec(order.filled_quantity):
                 order.filled_quantity = filled
-            if fill_price > 0 and filled > 0:
-                order.average_fill_price = fill_price
+                if fill_price > 0 and filled > 0:
+                    order.average_fill_price = fill_price
 
             intent = await session.scalar(
                 select(OrderIntent).where(OrderIntent.client_order_id == order.client_order_id)
@@ -151,8 +152,8 @@ async def sync_order_from_fills(session: Any, order: TradeOrder) -> Decimal:
         await session.scalars(select(TradeFill).where(TradeFill.order_id == order.id))
     ).all()
     total = sum((_dec(f.quantity) for f in fills), ZERO)
-    if total <= 0:
-        return ZERO
+    if total <= 0 or total < _dec(order.filled_quantity):
+        return total
     notional = sum((_dec(f.price) * _dec(f.quantity) for f in fills), ZERO)
     order.filled_quantity = total
     if notional > 0:
@@ -205,14 +206,9 @@ async def sync_position_entry_price(session: Any, order: TradeOrder) -> None:
             )
         )
     ).all()
-    ids = [o.id for o in entry_orders if o.id is not None]
-    if not ids:
-        return
-    fills = (
-        await session.scalars(select(TradeFill).where(TradeFill.order_id.in_(ids)))
-    ).all()
-    total = sum((_dec(f.quantity) for f in fills), ZERO)
-    notional = sum((_dec(f.price) * _dec(f.quantity) for f in fills), ZERO)
+    filled = [item for item in entry_orders if _dec(item.average_fill_price) > 0]
+    total = sum((_dec(item.filled_quantity) for item in filled), ZERO)
+    notional = sum((_dec(item.average_fill_price) * _dec(item.filled_quantity) for item in filled), ZERO)
     if total > 0 and notional > 0:
         pos.entry_price = notional / total
 
@@ -223,7 +219,7 @@ async def ingest_user_trades(rows: Any) -> int:
     data = normalize_rows(rows)
     if not data:
         return 0
-    async with SessionLocal() as session:
+    async with bus.fill_ingest_lock, SessionLocal() as session:
         for row in data:
             tid = row.get("id") or row.get("trade_id")
             if tid in (None, ""):
@@ -264,14 +260,39 @@ async def ingest_user_trades(rows: Any) -> int:
             # (see the docstring of sync_order_from_fills).
             await sync_order_from_fills(session, order)
             await sync_position_entry_price(session, order)
-            # PnL for system close orders was booked at close time without a fee (REST ack has none):
-            # deduct the real fee now so daily-loss accounting matches the exchange.
-            if fee > 0 and order.exec_channel in CLOSE_CHANNELS and _dec(order.realized_pnl) != 0:
-                order.realized_pnl = _dec(order.realized_pnl) - fee
-                if order.strategy_id:
-                    st = await session.get(Strategy, order.strategy_id)
-                    if st is not None:
-                        st.realized_pnl = _dec(st.realized_pnl) - fee
+            if fee > 0 and order.exec_channel in CLOSE_CHANNELS:
+                await _apply_late_close_fee(session, order, fee)
             inserted += 1
         await session.commit()
     return inserted
+
+
+async def _apply_late_close_fee(session: Any, order: TradeOrder, fee: Decimal) -> None:
+    audit = await session.scalar(select(AuditLog).where(
+        AuditLog.final_action == "POSITION_CLOSED",
+        AuditLog.indicators_snapshot["close_client_order_id"].as_string() == order.client_order_id,
+    ))
+    if audit is None and not _dec(order.realized_pnl):
+        return
+    if audit is not None and audit.indicators_snapshot.get("exchange_net_pnl"):
+        return
+    order.realized_pnl = _dec(order.realized_pnl) - fee
+    lost_win = False
+    if audit is not None:
+        snapshot = audit.indicators_snapshot
+        position = await session.get(Position, snapshot["position_id"])
+        if position is not None:
+            before = _dec(position.realized_pnl)
+            position.realized_pnl = before - fee
+            lost_win = before > 0 and position.realized_pnl <= 0
+        audit.indicators_snapshot = {
+            **snapshot, "close_fee": str(_dec(snapshot.get("close_fee")) + fee),
+            "pnl": str(order.realized_pnl),
+        }
+        audit.risk_reason = f"{(audit.risk_reason or '').split(' pnl=')[0]} pnl={order.realized_pnl:.4f}"
+    if order.strategy_id:
+        strategy = await session.get(Strategy, order.strategy_id)
+        if strategy is not None:
+            strategy.realized_pnl = _dec(strategy.realized_pnl) - fee
+            if lost_win:
+                strategy.win_trades = max(0, strategy.win_trades - 1)

@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, Optional
 
 from app.config import AI_PROVIDER_PRESETS
 from app.core.notifier import notifier
+from app.core.risk_guard import stop_distance_limits
 from app.core.shared_bus import bus
 from app.models import SystemSetting
 from app.schemas import AgentDecisionSchema
@@ -34,8 +35,37 @@ def _mask_decode_key(settings: SystemSetting) -> Optional[str]:
     return None
 
 
+SL_MIN = Decimal("1.0")
+SL_MAX = Decimal("2.5")
+
+
+def _stop_constraints(settings: SystemSetting, indicators: dict[str, Any]) -> dict[str, Any]:
+    minimum, maximum = stop_distance_limits(settings)
+    limits = {
+        "min_distance_fraction": float(minimum),
+        "max_distance_fraction": float(maximum),
+        "adjusted_sl_atr_range": None,
+    }
+    try:
+        entry = Decimal(str(indicators.get("close")))
+        atr = Decimal(str(indicators.get("atr")))
+    except InvalidOperation:
+        return limits
+    if not entry.is_finite() or not atr.is_finite() or entry <= 0 or atr <= 0:
+        return limits
+    lower = max(SL_MIN, minimum * entry / atr)
+    upper = min(SL_MAX, maximum * entry / atr)
+    if lower <= upper:
+        step = Decimal("0.0001")
+        lower = lower.quantize(step, rounding=ROUND_CEILING)
+        upper = upper.quantize(step, rounding=ROUND_FLOOR)
+        if lower <= upper:
+            limits["adjusted_sl_atr_range"] = [float(lower), float(upper)]
+    return limits
+
+
 def _clamp_decision(decision: AgentDecisionSchema) -> AgentDecisionSchema:
-    sl = min(2.5, max(1.0, float(decision.adjusted_sl_atr)))
+    sl = min(float(SL_MAX), max(float(SL_MIN), float(decision.adjusted_sl_atr)))
     tp = min(6.0, max(1.5, float(decision.adjusted_tp_atr)))
     return AgentDecisionSchema(
         approve=decision.approve,
@@ -146,8 +176,10 @@ class OpenAIAgent:
             "你是量化交易风控研判助手。"
             "你会收到一个**方向已由策略决定**的信号（signal 字段：LONG/SHORT）；"
             "你的任务是判断这个信号是否值得放行，而不是判断该做多还是做空——方向、数量、杠杆都不是你的职责。"
-            "只能返回 JSON，字段: approve(bool), confidence(0-1), adjusted_sl_atr(1.0-2.5), "
+            f"只能返回 JSON，字段: approve(bool), confidence(0-1), adjusted_sl_atr({SL_MIN}-{SL_MAX}), "
             "adjusted_tp_atr(1.5-6.0), reasoning(中文)。"
+            "止损距离比例为 adjusted_sl_atr × ATR / close。放行时倍数必须在 stop_constraints.adjusted_sl_atr_range 闭区间内，"
+            "尽量留出价格取整余量。若区间为 null 或合理止损不在区间内，必须返回 approve=false 并说明原因，不要为放行而缩紧止损。"
             "注意：indicators.volume 为 null 表示当前 bar 的成交量未知（数据源只有 ticker，不携带成交量），"
             "不代表零成交，也不要据此判定数据损坏；量能确实缺失时可以降低 confidence，"
             "但不要把它当成唯一的否决理由。"
@@ -159,6 +191,7 @@ class OpenAIAgent:
             fields["volume_note"] = "null = 当前 bar 成交量未知（非零成交）"
         user_payload = {
             "signal": signal_context or {},
+            "stop_constraints": _stop_constraints(settings, indicators),
             "indicators": fields,
             "positions": positions_overview,
             "funding": funding,

@@ -777,6 +777,18 @@ class TradingOrchestrator:
             stage["risk"] = {"approved": risk.approved, "reason": risk.reason, "qty": str(risk.quantity)}
 
             if not risk.approved:
+                if risk.reason == "STOP_INVALID":
+                    stop_check = {
+                        "entry_price": str(entry),
+                        "stop_loss": str(stop_loss),
+                        "price_tick": str(tick),
+                        "sl_atr_mult": sl_mult,
+                        "min_stop_distance_pct": str(settings.min_stop_distance_pct),
+                        "max_stop_distance_pct": str(settings.max_stop_distance_pct),
+                        **(risk.details or {}),
+                    }
+                    stage["risk"]["stop_check"] = stop_check
+                    indicators = {**indicators, "stop_check": stop_check}
                 session.add(
                     AuditLog(
                         strategy_id=st.id,
@@ -893,10 +905,6 @@ class TradingOrchestrator:
             session.add(order)
             await session.commit()
             await session.refresh(order)
-
-            intent.status = "SENT"
-            intent.attempts = 1
-            await session.commit()
 
             await self._execute_entry(
                 _EntryDraft(
@@ -1022,32 +1030,51 @@ class TradingOrchestrator:
         return True, ai_approved, ai_result
 
     async def _execute_entry(self, d: _EntryDraft) -> None:
-        """Place the entry order and settle its outcome (fill / ack / reject).
+        """Keep exchange snapshots out of the gap between a fill and its protection commit."""
+        async with bus.entry_reconcile_lock:
+            await d.session.refresh(d.settings, ["execution_mode", "mock_market", "kill_switch"])
+            reason = None
+            if d.settings.kill_switch:
+                reason = "KILL_SWITCH"
+            elif d.settings.execution_mode != d.order.execution_mode:
+                reason = "EXECUTION_MODE_CHANGED"
+            elif d.settings.execution_mode != "DRY_RUN":
+                if d.settings.mock_market:
+                    reason = "TRADE_REJECTED_MOCK_MARKET"
+                elif not bus.reconcile_ok:
+                    reason = "RECONCILE_REQUIRED"
+            if reason:
+                d.intent.status = "FAILED"
+                d.intent.last_error = reason
+                d.order.status = "REJECTED"
+                d.order.last_error_code = reason
+                d.order.finished_at = utcnow()
+                d.session.add(AuditLog(
+                    strategy_id=d.strategy.id, symbol=d.strategy.symbol, trigger_source=d.event.source,
+                    signal_direction=d.direction, risk_approved=False, risk_reason=reason,
+                    final_action="RISK_REJECTED", run_id=d.event.run_id,
+                ))
+                await d.session.commit()
+                return
+            d.intent.status = "SENT"
+            d.intent.attempts = 1
+            await d.session.commit()
+            result, watchdog = await self._submit_entry(d)
+            async with bus.fill_ingest_lock:
+                await self._settle_entry(d, result, watchdog)
+        if d.order.status == "FILLED":
+            await reconciler.run(trigger="EVENT", symbol=d.strategy.symbol)
 
-        Extracted verbatim from `_handle_event`; the local unpacking below keeps the
-        moved code byte-identical, so behaviour is unchanged.
-        """
-        session = d.session
+    async def _submit_entry(self, d: _EntryDraft) -> tuple[dict[str, Any], asyncio.Task]:
         settings = d.settings
-        event = d.event
         st = d.strategy
-        run = d.run
-        stage = d.stage
-        direction = d.direction
-        indicators = d.indicators
-        ai_approved = d.ai_approved
-        ai_result = d.ai_result
-        meta = d.meta
         risk = d.risk
         order = d.order
-        intent = d.intent
         side = d.side
         entry = d.entry
         stop_loss = d.stop_loss
         take_profit = d.take_profit
         client_order_id = d.client_order_id
-        eff_leverage = d.eff_leverage
-
 
         # Register a local stop BEFORE exchange protection confirms, so a fill is never
         # unprotected. It uses the planned stop price: `max_slippage_pct` only feeds
@@ -1088,6 +1115,29 @@ class TradingOrchestrator:
             protection_expiration=st.protection_expiration_seconds,
             reduce_only=False,
         )
+        return result, unprot_task
+
+    async def _settle_entry(self, d: _EntryDraft, result: dict[str, Any], unprot_task: asyncio.Task) -> None:
+        session = d.session
+        settings = d.settings
+        event = d.event
+        st = d.strategy
+        run = d.run
+        stage = d.stage
+        direction = d.direction
+        indicators = d.indicators
+        ai_approved = d.ai_approved
+        ai_result = d.ai_result
+        meta = d.meta
+        risk = d.risk
+        order = d.order
+        intent = d.intent
+        side = d.side
+        entry = d.entry
+        stop_loss = d.stop_loss
+        take_profit = d.take_profit
+        client_order_id = d.client_order_id
+        eff_leverage = d.eff_leverage
         protection_ids = result.get("protection_ids") or []
         stop_order_id = result.get("stop_order_id") or (str(protection_ids[0]) if protection_ids else None)
         tp_order_id = result.get("tp_order_id")
@@ -1099,13 +1149,8 @@ class TradingOrchestrator:
                 message=f"{st.symbol} 止盈条件单未挂上（{result.get('tp_error')}），将仅由本地止盈监控执行",
                 dedupe_key=f"tpfail:{client_order_id}",
             )
-        # Reload order after commit
-        order = await session.scalar(
-            select(TradeOrder).where(TradeOrder.client_order_id == client_order_id)
-        )
-        intent = await session.scalar(
-            select(OrderIntent).where(OrderIntent.client_order_id == client_order_id)
-        )
+        await session.refresh(order)
+        await session.refresh(intent)
         if result.get("ok") and result.get("status") in {"FILLED", "ACKNOWLEDGED"}:
             order.exchange_order_id = result.get("exchange_order_id")
             order.acknowledged_at = utcnow()
@@ -1122,24 +1167,25 @@ class TradingOrchestrator:
             if intent:
                 intent.status = "ACKED"
                 intent.exchange_order_id = order.exchange_order_id
-            if result.get("status") == "FILLED" or settings.execution_mode == "DRY_RUN":
+            if order.status == "FILLED" or result.get("status") == "FILLED" or settings.execution_mode == "DRY_RUN":
+                if order.status != "FILLED" or not order.filled_quantity or not order.average_fill_price:
+                    order.filled_quantity = Decimal(str(result.get("filled_quantity", risk.quantity)))
+                    order.average_fill_price = Decimal(str(result.get("average_fill_price", entry)))
                 order.status = "FILLED"
-                order.filled_quantity = Decimal(str(result.get("filled_quantity", risk.quantity)))
-                order.average_fill_price = Decimal(str(result.get("average_fill_price", entry)))
-                order.finished_at = utcnow()
+                order.finished_at = order.finished_at or utcnow()
                 if intent:
                     intent.status = "FILLED"
-                fill = TradeFill(
-                    exchange_fill_id=f"fill-{uuid.uuid4().hex[:16]}",
-                    order_id=order.id,
-                    quantity=order.filled_quantity,
-                    price=order.average_fill_price or entry,
-                    fee_amount=Decimal(str(result.get("fee_amount", "0"))),
-                    fee_currency=result.get("fee_currency"),
-                    filled_at=utcnow(),
-                    raw_event_summary={"mode": settings.execution_mode},
-                )
-                session.add(fill)
+                if settings.execution_mode == "DRY_RUN":
+                    session.add(TradeFill(
+                        exchange_fill_id=f"fill-{uuid.uuid4().hex[:16]}",
+                        order_id=order.id,
+                        quantity=order.filled_quantity,
+                        price=order.average_fill_price or entry,
+                        fee_amount=Decimal(str(result.get("fee_amount", "0"))),
+                        fee_currency=result.get("fee_currency"),
+                        filled_at=utcnow(),
+                        raw_event_summary={"mode": settings.execution_mode},
+                    ))
                 prot_id = None
                 if stop_order_id:
                     prot_id = stop_order_id
@@ -1199,12 +1245,9 @@ class TradingOrchestrator:
                     )
                 )
                 final_action = "ORDER_PLACED"
-                # commit first: the Reconciler uses its own session and must see this Position
-                # (otherwise it would see an "orphan" and, under SQLite, contend for the write lock).
-                await session.commit()
-                await reconciler.run(trigger="EVENT", symbol=st.symbol)
             else:
-                order.status = "ACKNOWLEDGED"
+                if order.status == "SUBMITTING":
+                    order.status = "ACKNOWLEDGED"
                 final_action = "ORDER_PLACED"
                 asyncio.create_task(
                     self._schedule_open_timeout(

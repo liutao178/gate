@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -26,13 +27,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.core import fill_ingest
+from app.core import notifier as notifier_module
 from app.core import reconciler as recon_mod
 from app.core import trading_orchestrator as orch
 from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.openai_agent import AgentResult
+from app.core.position_closer import close_position_market
 from app.core.shared_bus import MarketEvent, bus
+from app.core.stop_monitor import StopMonitor
 from app.models import (
+    Alert,
     AuditLog,
     Base,
     OrderIntent,
@@ -40,6 +45,7 @@ from app.models import (
     PositionStop,
     Strategy,
     SystemSetting,
+    TradeFill,
     TradeOrder,
 )
 from app.schemas import AgentDecisionSchema
@@ -297,12 +303,251 @@ async def test_dual_plus_position_mode_is_rejected():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["KILL_SWITCH", "EXECUTION_MODE_CHANGED"])
+async def test_entry_rechecks_settings_after_intent_commit(monkeypatch, reason):
+    async with orch_env() as (session, _settings, Session):
+        strategy = await _add_strategy(session)
+        execute = orch.trading_orchestrator._execute_entry
+
+        async def change_settings(draft):
+            async with Session() as other:
+                settings = await other.scalar(select(SystemSetting))
+                if reason == "KILL_SWITCH":
+                    settings.kill_switch = True
+                else:
+                    settings.execution_mode = "TESTNET"
+                await other.commit()
+            await execute(draft)
+
+        monkeypatch.setattr(orch.trading_orchestrator, "_execute_entry", change_settings)
+        with patch.object(gate_client, "place_order") as submit:
+            await orch.trading_orchestrator._handle_event(_signal_event(strategy.id))
+            submit.assert_not_awaited()
+        async with Session() as check:
+            assert await check.scalar(select(OrderIntent.status)) == "FAILED"
+            assert await check.scalar(select(TradeOrder.last_error_code)) == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrival", ["WS_FIRST", "REST_FIRST", "LATE_ACK"])
+async def test_entry_protection_and_fills_survive_concurrent_reconcile(monkeypatch, arrival):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, _settings, Session):
+        strategy = await _add_strategy(session)
+        remote = [{"symbol": "BTC_USDT", "side": "LONG", "quantity": "3.333", "entry_price": "100"}]
+        snapshots = AsyncMock(return_value=remote)
+        rearm = AsyncMock(return_value={"ok": True, "id": "duplicate"})
+        monkeypatch.setattr(gate_client, "get_positions", snapshots)
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "get_funding", AsyncMock(return_value={}))
+        monkeypatch.setattr(gate_client, "set_leverage", AsyncMock(return_value={"ok": True}))
+        monkeypatch.setattr(gate_client, "place_price_order", rearm)
+        trade = dict(id=1234, order_id=42, contract="BTC_USDT", size="3.333", price="100", fee="0.01")
+        pending = []
+
+        async def place_order(settings, **params):
+            trade["text"] = params["client_order_id"]
+            if arrival != "REST_FIRST":
+                assert await fill_ingest.ingest_user_trades([trade]) == 1
+            for trigger in ("EVENT", "PERIODIC"):
+                pending.append(asyncio.create_task(recon_mod.reconciler.run(trigger=trigger)))
+            await asyncio.sleep(0)
+            snapshots.assert_not_awaited()
+            return {
+                "ok": True, "status": "ACKNOWLEDGED" if arrival == "LATE_ACK" else "FILLED",
+                "exchange_order_id": "42", "filled_quantity": "3.333", "average_fill_price": "100",
+                "stop_order_id": "stop", "tp_order_id": "profit",
+            }
+
+        monkeypatch.setattr(gate_client, "place_order", place_order)
+        await asyncio.wait_for(orch.trading_orchestrator._handle_event(_signal_event(strategy.id)), 5)
+        assert len(pending) == 2
+        results = await asyncio.wait_for(asyncio.gather(*pending), 5)
+        assert all(result["ok"] for result in results)
+        rearm.assert_not_awaited()
+        inserted = await asyncio.gather(*(fill_ingest.ingest_user_trades([trade]) for _ in range(2)))
+        assert sum(inserted) == int(arrival == "REST_FIRST")
+        async with Session() as check:
+            position = (await check.scalars(select(Position))).one()
+            assert (position.protection_order_id, position.take_profit_order_id) == ("stop", "profit")
+            fill = (await check.scalars(select(TradeFill))).one()
+            assert fill.exchange_fill_id == "gt-1234"
+            order = (await check.scalars(select(TradeOrder))).one()
+            assert order.status == "FILLED" and order.filled_quantity == fill.quantity
+            assert order.fee_amount == Decimal("0.01")
+
+
+@pytest.mark.asyncio
+async def test_interrupted_close_reuses_order_and_does_not_charge_exchange_net_twice(monkeypatch):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, _settings, Session):
+        position = Position(symbol="BTC_USDT", side="LONG", quantity=2, execution_mode="TESTNET",
+                            entry_price=100, status="CLOSING")
+        session.add(position)
+        await session.flush()
+        session.add(TradeOrder(client_order_id="t-man-interrupted", symbol="BTC_USDT", side="SELL",
+                               quantity=2, exec_channel="MANUAL_CLOSE", status="SUBMITTING", execution_mode="TESTNET"))
+        await session.commit()
+        history = [dict(text="t-man-interrupted", time=time.time(), side="long", short_price="99", pnl="-2.02")]
+        monkeypatch.setattr(gate_client, "get_positions", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "get_position_close", AsyncMock(return_value=history))
+        monkeypatch.setattr(gate_client, "_request", AsyncMock(return_value=[]))
+        await recon_mod.reconciler.run(trigger="BOOT")
+        trade = dict(id=999, text="t-man-interrupted", contract="BTC_USDT", size=-2, price=99, fee="0.02")
+        assert await fill_ingest.ingest_user_trades([trade]) == 1
+        async with Session() as check:
+            closed = (await check.scalars(select(Position))).one()
+            order = (await check.scalars(select(TradeOrder))).one()
+            assert closed.status == "CLOSED" and order.status == "FILLED"
+            assert closed.realized_pnl == order.realized_pnl == Decimal("-2.02")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [True, False])
+async def test_close_does_not_lock_equity_updates_or_lose_fill_fee(tmp_path, monkeypatch, early):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'close.db').as_posix()}",
+                                 connect_args={"timeout": 0.1})
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(fill_ingest, "SessionLocal", sessions)
+        monkeypatch.setattr(recon_mod, "SessionLocal", sessions)
+        monkeypatch.setattr(gate_client, "get_positions", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "get_market_meta", AsyncMock(return_value={"contract_multiplier": "0.0001"}))
+        monkeypatch.setattr(gate_client, "get_funding_paid", AsyncMock(return_value=Decimal(0)))
+        monkeypatch.setattr(gate_client, "_request", AsyncMock(return_value=[]))
+        trade = dict(id=1696290172, order_id=88, contract="BTC_USDT", size=-2, price="45402.9", fee="0.00454029")
+
+        async def update_equity():
+            async with sessions() as other:
+                settings = await other.scalar(select(SystemSetting))
+                settings.account_equity_usdt -= Decimal("0.01")
+                await other.commit()
+
+        async def send(settings, **params):
+            await update_equity()
+            trade["text"] = params["client_order_id"]
+            if early:
+                assert await fill_ingest.ingest_user_trades([trade]) == 1
+            assert (await recon_mod.reconciler.run(trigger="EVENT"))["ok"]
+            return dict(ok=True, exchange_order_id="88", average_fill_price="45402.9")
+
+        async def cancel(settings, order_id):
+            await update_equity()
+            return {"ok": True}
+
+        monkeypatch.setattr(gate_client, "close_position", send)
+        monkeypatch.setattr(gate_client, "cancel_price_order", cancel)
+        async with sessions() as session:
+            settings = SystemSetting(execution_mode="TESTNET", mock_market=False)
+            session.add(settings)
+            strategy = await _add_strategy(session)
+            position = Position(symbol="BTC_USDT", strategy_id=strategy.id, side="LONG", quantity=2,
+                                execution_mode="TESTNET", entry_price=Decimal("45423.9"),
+                                entry_order_id="t-gat-order", protection_order_id="123")
+            session.add(position)
+            session.add(TradeOrder(client_order_id="t-gat-order", symbol=position.symbol, side="BUY",
+                                   quantity=2, filled_quantity=2, status="FILLED", fee_amount=Decimal("0.00454239")))
+            await session.commit()
+            async with bus.close_intent_locks[position.id]:
+                result = await close_position_market(session, settings, position, reason="MANUAL_CLOSE",
+                                                     channel="MANUAL_CLOSE", id_prefix="t-man")
+                assert result["ok"]
+                await session.commit()
+        assert await fill_ingest.ingest_user_trades([trade]) == int(not early)
+        assert await fill_ingest.ingest_user_trades([trade]) == 0
+        async with sessions() as check:
+            expected = Decimal("-0.01328268")
+            closed = (await check.scalars(select(Position))).one()
+            assert (closed.status, closed.close_reason, closed.realized_pnl) == ("CLOSED", "MANUAL_CLOSE", expected)
+            assert await check.scalar(select(Strategy.realized_pnl)) == expected
+            order = await check.scalar(select(TradeOrder).where(TradeOrder.exchange_order_id == "88"))
+            assert order.realized_pnl == expected and order.fee_amount == Decimal(trade["fee"])
+            assert (await check.scalars(select(TradeFill.exchange_fill_id))).one() == "gt-1696290172"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_late_partial_fill_does_not_replace_rest_totals():
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, _settings, Session):
+        session.add(TradeOrder(
+            client_order_id="t-gat-late", exchange_order_id="42", symbol="BTC_USDT", side="BUY",
+            execution_mode="TESTNET", status="FILLED", quantity=2, filled_quantity=2, average_fill_price=100,
+        ))
+        await session.commit()
+        await fill_ingest.ingest_user_trades([dict(id=71, order_id=42, size=1, price=99, fee="0.01")])
+        await fill_ingest.ingest_orders([dict(id=42, size=2, left=1, fill_price=99, status="open")])
+        async with Session() as check:
+            order = (await check.scalars(select(TradeOrder))).one()
+            assert (order.status, order.filled_quantity, order.average_fill_price) == ("FILLED", 2, 100)
+        await fill_ingest.ingest_user_trades([dict(id=72, order_id=42, size=1, price=101, fee="0.02")])
+        async with Session() as check:
+            order = (await check.scalars(select(TradeOrder))).one()
+            assert (order.filled_quantity, order.average_fill_price, order.fee_amount) == (2, 100, Decimal("0.03"))
+
+
+@pytest.mark.asyncio
+async def test_rollback_discards_deferred_alerts_without_silencing_future_alerts(monkeypatch):
+    alerts = notifier_module.Notifier()
+    async with orch_env() as (_session, _settings, Session):
+        monkeypatch.setattr(notifier_module, "SessionLocal", Session)
+        monkeypatch.setattr(alerts, "_toast", AsyncMock())
+        details = dict(event_key="MISSING_STOP", level="P0", title="test", message="test")
+        with pytest.raises(RuntimeError, match="rollback"):
+            async with alerts.defer_until_commit():
+                await alerts.emit(**details)
+                raise RuntimeError("rollback")
+        async with Session() as check:
+            assert await check.scalar(select(Alert)) is None
+        await alerts.emit(**details)
+        async with Session() as check:
+            assert (await check.scalars(select(Alert.event_key))).one() == "MISSING_STOP"
+
+
+@pytest.mark.asyncio
+async def test_adoption_commits_before_alerts_use_another_sqlite_connection(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'alerts.db').as_posix()}",
+                                 connect_args={"timeout": 0.1})
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        alerts = notifier_module.Notifier()
+        monkeypatch.setattr(alerts, "_toast", AsyncMock())
+        monkeypatch.setattr(notifier_module, "SessionLocal", sessions)
+        monkeypatch.setattr(recon_mod, "SessionLocal", sessions)
+        monkeypatch.setattr(recon_mod, "notifier", alerts)
+        remote = [{"symbol": "BTC_USDT", "side": "LONG", "quantity": "2", "entry_price": "100"}]
+        monkeypatch.setattr(gate_client, "get_positions", AsyncMock(return_value=remote))
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        rearm = AsyncMock(return_value={"ok": True, "id": "rearmed"})
+        monkeypatch.setattr(gate_client, "place_price_order", rearm)
+        async with sessions() as session:
+            session.add(SystemSetting(execution_mode="TESTNET", mock_market=False))
+            session.add(TradeOrder(client_order_id="t-gat-test", symbol="BTC_USDT", side="BUY",
+                                   quantity=2, stop_loss=98, status="FILLED", exec_channel="GATE_API",
+                                   execution_mode="TESTNET"))
+            await session.commit()
+        await asyncio.gather(recon_mod.reconciler.run(trigger="EVENT"), recon_mod.reconciler.run())
+        rearm.assert_awaited_once()
+        async with sessions() as check:
+            assert (await check.scalars(select(Position.protection_order_id))).one() == "rearmed"
+            assert set(await check.scalars(select(Alert.event_key))) == {"MISSING_STOP", "ORPHAN_ADOPTED"}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_happy_path_places_order_position_and_local_stop():
     async with orch_env() as (session, _settings, Session):
         st = await _add_strategy(session)
         await orch.trading_orchestrator._handle_event(_signal_event(st.id))
         async with Session() as chk:
             snap = await _snapshot(chk)
+            fill = (await chk.scalars(select(TradeFill))).one()
+            assert fill.exchange_fill_id.startswith("fill-")
 
     assert [(a, r) for a, r, _ in snap.actions] == [("ORDER_PLACED", "OK")]
 
@@ -328,6 +573,72 @@ async def test_happy_path_places_order_position_and_local_stop():
     assert hs_side == "LONG"
     assert Decimal(hs_stop) == Decimal("97")
     assert Decimal(hs_tp) == Decimal("105")
+
+
+@pytest.mark.asyncio
+async def test_ai_receives_stop_limits_but_cannot_override_risk_guard():
+    async with orch_env() as (session, settings, Session):
+        settings.openai_api_key_enc = "test-only"
+        strategy = await _add_strategy(session, enable_ai_filter=True)
+        event = _signal_event(strategy.id, signal="SHORT")
+        event.snapshot["indicators"]["atr"] = 4
+        with patch("openai.AsyncOpenAI") as client:
+            create = AsyncMock()
+            client.return_value.chat.completions.create = create
+            create.return_value.choices = [client.return_value]
+            client.return_value.message.content = AgentDecisionSchema(
+                approve=True, confidence=0.8, adjusted_sl_atr=2, adjusted_tp_atr=3, reasoning="test"
+            ).model_dump_json()
+            create.return_value.usage = None
+            await orch.trading_orchestrator._handle_event(event)
+            payload = json.loads(create.await_args.kwargs["messages"][1]["content"])
+            assert payload["stop_constraints"]["adjusted_sl_atr_range"] == [1.0, 1.25]
+        async with Session() as check:
+            audit = (await check.scalars(select(AuditLog))).one()
+            assert audit.ai_approved and audit.risk_reason == "STOP_INVALID"
+            assert await check.scalar(select(OrderIntent)) is None
+
+
+@pytest.mark.asyncio
+async def test_stop_rejection_records_trigger_and_distance():
+    async with orch_env() as (session, settings, Session):
+        strategy = await _add_strategy(session)
+        event = _signal_event(strategy.id, signal="SHORT")
+        event.snapshot["indicators"]["atr"] = 4
+        await orch.trading_orchestrator._handle_event(event)
+        async with Session() as check:
+            audit = (await check.scalars(select(AuditLog))).one()
+            assert audit.risk_reason == "STOP_INVALID"
+            details = audit.indicators_snapshot["stop_check"]
+            assert Decimal(details["entry_price"]) == 100
+            assert Decimal(details["stop_loss"]) == 106
+            assert details["sl_atr_mult"] == 1.5
+            assert Decimal(details["stop_distance_pct"]) == Decimal("0.06")
+            assert Decimal(details["max_stop_distance_pct"]) == settings.max_stop_distance_pct
+            assert await check.scalar(select(OrderIntent)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("reason", ["STOP_LOSS_LOCAL", "TAKE_PROFIT_LOCAL"])
+async def test_local_protection_closes_filled_entry_once(side, reason):
+    async with orch_env() as (session, _settings, Session):
+        strategy = await _add_strategy(session)
+        await orch.trading_orchestrator._handle_event(_signal_event(strategy.id, signal=side))
+        stop, = bus.hard_stops.values()
+        trigger = stop.stop_price if reason == "STOP_LOSS_LOCAL" else stop.take_profit
+        bus.set_price(strategy.symbol, trigger)
+        monitor = StopMonitor()
+        assert monitor.scan_once() == 1
+        assert monitor.scan_once() == 0
+        await orch.trading_orchestrator._handle_event(bus.event_queue.get_nowait())
+        async with Session() as check:
+            position = (await check.scalars(select(Position))).one()
+            assert (position.status, position.close_reason) == ("CLOSED", reason)
+            assert position.realized_pnl > 0 if reason == "TAKE_PROFIT_LOCAL" else position.realized_pnl < 0
+            snapshot = await _snapshot(check)
+            assert [order[0] for order in snapshot.orders] == ["FILLED", "FILLED"]
+            assert not snapshot.hard_stop_details
 
 
 @pytest.mark.asyncio

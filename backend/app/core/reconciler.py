@@ -48,6 +48,10 @@ class Reconciler:
         trigger: str = "PERIODIC",
         symbol: str | None = None,
     ) -> dict[str, Any]:
+        async with notifier.defer_until_commit(), bus.entry_reconcile_lock:
+            return await self._reconcile(trigger, symbol)
+
+    async def _reconcile(self, trigger: str, symbol: str | None) -> dict[str, Any]:
         actions: list[dict[str, Any]] = []
         drift = 0
         async with SessionLocal() as session:
@@ -100,6 +104,12 @@ class Reconciler:
                 intent_q = intent_q.where(OrderIntent.symbol == symbol)
             intents = (await session.scalars(intent_q)).all()
             for intent in intents:
+                if intent.reduce_only and intent.status == "SENT":
+                    closing_ids = await session.scalars(select(Position.id).where(
+                        Position.symbol == intent.symbol, Position.status == "CLOSING"
+                    ))
+                    if any(bus.close_intent_locks[pid].locked() for pid in closing_ids):
+                        continue
                 # Best-effort: if exchange has matching open order, mark ACKED; else UNKNOWN
                 matched = next((o for o in remote_orders if _order_matches_intent(o, intent)), None)
                 if matched:
@@ -134,6 +144,8 @@ class Reconciler:
             local_keys = {(p.symbol, p.side) for p in local_positions}
 
             for pos in local_positions:
+                if bus.close_intent_locks[pos.id].locked():
+                    continue
                 if symbol and pos.symbol != symbol:
                     continue
                 key = (pos.symbol, pos.side)
@@ -145,7 +157,7 @@ class Reconciler:
                     if resolved is not None:
                         actions.append(resolved)
                         continue
-                if remote is None and pos.status in {"OPEN", "OPENING"}:
+                if remote is None and pos.status in {"OPEN", "OPENING", "CLOSING"}:
                     pos.status = "RECONCILIATION_REQUIRED"
                     drift += 1
                     actions.append({"action": "LOCAL_WITHOUT_REMOTE", "symbol": pos.symbol, "side": pos.side})
@@ -178,7 +190,7 @@ class Reconciler:
                             }
                         )
                     pos.last_reconciled_at = utcnow()
-                    if pos.status == "RECONCILIATION_REQUIRED":
+                    if pos.status in {"RECONCILIATION_REQUIRED", "CLOSING"}:
                         pos.status = "OPEN"
 
                     # Has position but no protection → re-arm
@@ -296,6 +308,7 @@ class Reconciler:
         opened_ts = (pos.opened_at or utcnow()).replace(tzinfo=timezone.utc).timestamp() - 5
         want_side = "long" if pos.side == "LONG" else "short"
         match: Optional[dict[str, Any]] = None
+        interrupted: TradeOrder | None = None
         already_booked: Optional[dict[str, Any]] = None
         for row in await gate_client.get_position_close(settings, pos.symbol):
             try:
@@ -307,9 +320,22 @@ class Reconciler:
             # The exchange's close row echoes the client order id of the close we sent. If we
             # already have that order, this fill is booked; taking it again is a double count.
             row_text = str(row.get("text") or "")
-            if row_text and await session.scalar(
-                select(TradeOrder.id).where(TradeOrder.client_order_id == row_text)
-            ):
+            local_order = await session.scalar(
+                select(TradeOrder).where(TradeOrder.client_order_id == row_text)
+            ) if row_text else None
+            if local_order is not None:
+                await session.refresh(pos)
+                if (
+                    pos.status == "CLOSING"
+                    and local_order.symbol == pos.symbol
+                    and local_order.execution_mode == pos.execution_mode
+                    and local_order.side == ("SELL" if pos.side == "LONG" else "BUY")
+                    and local_order.quantity == pos.quantity
+                    and local_order.created_at >= pos.opened_at
+                ):
+                    interrupted = local_order
+                    match = row
+                    break
                 already_booked = row
                 continue
             match = row
@@ -360,13 +386,23 @@ class Reconciler:
             mk = bus.latest_marks.get(pos.symbol) or bus.latest_prices.get(pos.symbol)
             exit_price = Decimal(str(mk)) if mk else Decimal(str(pos.entry_price))
 
+        if interrupted is not None:
+            interrupted.status = "FILLED"
+            interrupted.finished_at = interrupted.finished_at or utcnow()
+            intent = await session.scalar(select(OrderIntent).where(
+                OrderIntent.client_order_id == interrupted.client_order_id
+            ))
+            if intent is not None:
+                intent.status = "FILLED"
         pnl = await finalize_close(
             session,
             settings,
             pos,
             exit_price=exit_price,
             reason=reason,
-            channel="EXCHANGE_PROTECTION",
+            order=interrupted,
+            channel=interrupted.exec_channel if interrupted else "EXCHANGE_PROTECTION",
+            fee=Decimal(str(interrupted.fee_amount or 0)) if interrupted else Decimal("0"),
             pnl_override=pnl_override,
             skip_cancel_ids=[triggered[1]] if triggered else [],
         )
