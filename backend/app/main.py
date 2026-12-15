@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +18,7 @@ from app.api import strategies as strategies_api
 from app.api import stream as stream_api
 from app.api import trading as trading_api
 from app.config import get_settings
+from app.core import local_auth
 from app.core.gate_api_map import self_check
 from app.core.gate_client import gate_client
 from app.core.market_feed import market_feed
@@ -68,6 +71,10 @@ async def lifespan(app: FastAPI):
         print("bind_host must be 127.0.0.1", file=sys.stderr)
         raise SystemExit(1)
     _acquire_instance_lock()
+    # Create the local API token on first boot and say where it is (not the value itself — it must
+    # not be written to a log).
+    local_auth.get_token()
+    print(f"[local-auth] write token file: {local_auth.token_path()}", flush=True)
     self_check()
     await init_db()
     bus.boot_stage = "STATE_RESTORED"
@@ -159,6 +166,34 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _require_local_token(request: Request, call_next):
+    """G-22: state-changing `/api/*` calls must carry `X-Local-Token`.
+
+    Reads stay open (the dashboard and the SSE stream need them, and `EventSource` cannot set
+    headers); the exempt prefixes authenticate themselves (webhook HMAC / manual token).
+    """
+    if local_auth.needs_token(request.method, request.url.path) and not local_auth.token_matches(
+        request.headers.get(local_auth.TOKEN_HEADER)
+    ):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "request_id": uuid.uuid4().hex,
+                "ok": False,
+                "error_code": "LOCAL_TOKEN_REQUIRED",
+                "message": (
+                    "写操作需要本机 API 令牌：请在请求头带 X-Local-Token"
+                    "（令牌文件：%LOCALAPPDATA%\\gate-ai-trader\\api.token）"
+                ),
+                "data": None,
+            },
+        )
+    return await call_next(request)
+
+
 app.include_router(strategies_api.router)
 app.include_router(trading_api.router)
 app.include_router(settings_api.router)

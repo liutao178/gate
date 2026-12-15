@@ -816,6 +816,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | G-09 | ✅ 真实数据源（v1.3）：FOMC 官方（federalreserve.gov）+ 宏观发布（ForexFactory 周历）+ crypto 快讯（Cointelegraph RSS，默认只入库进复核队列）。⚠️ 仍无**付费级快讯推送**（CryptoPanic 免费档已停） | `docs/NewsIntel-v1.3.md` |
 | G-11 | ✅ K 线启动回填（v1.0.10 §2.1）：300 根 × 4 周期，失败退避重试 | `test_market_feed_history.py` |
 | G-12 | ✅ 降级取真实价（v1.0.10 §2.3）：`raw.last_price/mark_price`，不喂 K 线，仍禁开仓 | 同上 + `_tick_rest` 用例 |
+| G-22 | ✅ 写接口鉴权：非 GET 的 `/api/*` 需 `X-Local-Token`（`app/main.py::_require_local_token` / `app/core/local_auth.py`；令牌在 `%LOCALAPPDATA%\gate-ai-trader\api.token`）。GET/SSE 仍开放（`EventSource` 不能带头）；webhook/manual 端点保留各自鉴权。⚠️ 读接口仍未鉴权 | `tests/unit/test_local_auth.py` + 401/200 实测 |
 
 #### 未解决
 
@@ -830,7 +831,6 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | G-19 | Toast 注入面 | 外部标题进入告警文案 |
 | G-20 | 手动事件时区固定 UTC | 易误填 |
 | G-21 | 密钥明文入库（**已确认的设计决定**，不是 bug） | `*_enc` 字段名仅历史遗留；备份/网盘同步/截屏/本机恶意软件可能带走明文 |
-| G-22 | 无登录/鉴权（`feed/manual` 除外） | 同机进程可调用高危接口 |
 | G-23 | AI 费用固定单价估算 | 预算仅粗略限流 |
 | G-24 | 无外部指标持久化/可视化 | — |
 | G-25 | 无定时备份/无备份自动化（**Alembic 已接入**，手写 `_COLUMN_MIGRATIONS` 已删） | 只能手工跑备份；复制 `.db` 会丢 WAL 未合并写入，必须用 `sqlite3.backup()` |
@@ -847,7 +847,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 1. 以 Testnet 完整跑通一轮策略闭环（`testnet_e2e.py` + 启动后端让策略真实出信号）。
 2. 重启后端以加载最新代码（旧进程仍运行旧逻辑）。
 3. 若曾在对话/聊天中粘贴过 API Key，建议删除并重建。
-4. 评估 LIVE 前是否补 G-21/G-22（密钥加密、接口鉴权）。
+4. 评估 LIVE 前是否补 G-21（密钥加密）；G-22 写接口鉴权已补（`X-Local-Token`，GET/SSE 仍开放）。
 5. 历史数据脏了先跑 `scripts/reset_trading_data.py`（先干跑），**不要删库重建**（会连密钥和新闻日历一起丢）。
 6. 备份 `backend/data/` 前确认用 `sqlite3.backup()`，并意识到备份里含明文密钥。
 
@@ -874,4 +874,4 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 | 前端 | ✅（5 页） | 部分后端能力无界面 |
 | 前端实时通道 | ✅ | Gate 走 SSE（`/api/stream`）；黄金通道仍轮询（无 SSE 端点） |
 | 工程化（迁移/工具链/CI） | ✅ | Alembic + ruff + eslint/tsc + GitHub Actions；`ruff format`/prettier 未进 CI（不强制格式化），无 git hook |
-| 鉴权/密钥加密 | ❌ | 本机单用户假设；密钥明文（G-21，已确认的设计决定） |
+| 鉴权 | 写接口 ✅（`X-Local-Token`，G-22）；读接口 / 密钥加密 ❌ | 读接口仍开放（SSE 不能带头）；密钥明文（G-21，已确认的设计决定） |

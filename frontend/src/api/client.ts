@@ -1,9 +1,61 @@
-import axios, { type AxiosInstance } from "axios";
+import axios, { type AxiosInstance, type InternalAxiosRequestConfig } from "axios";
 
 export type Venue = "gate" | "gold";
 
 let _venue: Venue = "gate";
-let _client: AxiosInstance = axios.create({ baseURL: "/", timeout: 30000 });
+// Initialised through makeClient() (a hoisted function declaration) so the token + 401 interceptors
+// also apply to the default venue. They used to be installed only by setApiVenue(), so a fresh
+// page's first `PUT /api/settings` went out without X-Local-Token and got 401 — with no prompt.
+let _client: AxiosInstance = makeClient("/");
+
+// G-22: state-changing calls need the local API token (`%LOCALAPPDATA%\gate-ai-trader\api.token`,
+// printed by `python -m scripts.show_api_token`). GETs stay open — the SSE stream and the dashboard
+// rely on them, and EventSource cannot send headers.
+const TOKEN_KEY = "gate_local_api_token";
+
+function attachToken(config: InternalAxiosRequestConfig): InternalAxiosRequestConfig {
+  const method = String(config.method || "get").toLowerCase();
+  if (method !== "get" && method !== "head") {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (token) config.headers.set("X-Local-Token", token);
+  }
+  return config;
+}
+
+export function getLocalApiToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+export function setLocalApiToken(token: string): void {
+  const trimmed = token.trim();
+  if (trimmed) localStorage.setItem(TOKEN_KEY, trimmed);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+function makeClient(baseURL: string): AxiosInstance {
+  const client = axios.create({ baseURL, timeout: 30000 });
+  client.interceptors.request.use(attachToken);
+  client.interceptors.response.use(
+    (resp) => resp,
+    async (error) => {
+      const cfg = error?.config as (InternalAxiosRequestConfig & { _tokenRetried?: boolean }) | undefined;
+      if (error?.response?.status === 401 && cfg && !cfg._tokenRetried) {
+        const entered = window.prompt(
+          "写操作需要本机 API 令牌。\n令牌在 %LOCALAPPDATA%\\gate-ai-trader\\api.token\n" +
+            "（或运行 python -m scripts.show_api_token 查看）",
+          getLocalApiToken(),
+        );
+        if (entered !== null) {
+          setLocalApiToken(entered);
+          cfg._tokenRetried = true;
+          return client.request(cfg);
+        }
+      }
+      return Promise.reject(error);
+    },
+  );
+  return client;
+}
 
 export function getVenue(): Venue {
   return _venue;
@@ -12,10 +64,7 @@ export function getVenue(): Venue {
 /** Switch API base: Gate → `/` (proxy :8000), Gold → `/gold-api` (proxy :8001). */
 export function setApiVenue(venue: Venue) {
   _venue = venue;
-  _client = axios.create({
-    baseURL: venue === "gold" ? "/gold-api" : "/",
-    timeout: 30000,
-  });
+  _client = makeClient(venue === "gold" ? "/gold-api" : "/");
 }
 
 export const api = {

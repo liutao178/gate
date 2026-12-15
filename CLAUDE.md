@@ -282,6 +282,14 @@ Testnet/Live 下每次都带一次签名的 `GET /futures/usdt/accounts`。
 **非官方镜像要节流**：ForexFactory 周历（`adapters/economic_calendar.py`）开发期连拉 3 次就吃到
 HTTP 429。这类源必须"成功后再等 `REFRESH_SEC` 才允许下一次 + 失败指数退避"，否则你会把自己的 IP 打封。
 
+**写 `/api/*` 需要 `X-Local-Token`（G-22）**。中间件是 `app/main.py::_require_local_token`，规则在
+`app/core/local_auth.py`：非 GET 的 `/api/*` 一律要令牌（`hmac.compare_digest`），例外是自带鉴权的
+`/api/news/webhook/` 与 `/api/news/feed/manual`。令牌首次启动时生成在
+`%LOCALAPPDATA%\gate-ai-trader\api.token`，用 `python -m scripts.show_api_token` 查看——**不要把令牌值写进日志**。
+GET（含 SSE `/api/stream`）不受限，因为 `EventSource` 不能带请求头。前端 `client.ts` 对非 GET 自动加头，
+401 时弹框让人粘贴令牌并重试一次；新增写操作走 `api.post/put/delete`，不要自己 `fetch` 绕过。
+自动化脚本调 `/api` 写接口也要带这个头。
+
 ## 7. 不要动的部分
 
 `main.py` 的启动状态机（`BOOTING → CLOCK_SKEW → MARKET_DATA_WARM → RECONCILE_REQUIRED → READY`）、`RiskGuard` 的拦截顺序、`order_intents` 先落库再发单、无保护窗口超时平仓、`stop_monitor` 的双通道止损——这些是资金安全的骨架，不是普通业务逻辑。
