@@ -77,6 +77,7 @@
 | 网络 | 仅绑定 `127.0.0.1:8000`（`bind_host` 非本机拒绝启动）；前端 `127.0.0.1:5173`；CORS 白名单仅这两个源 |
 | 单实例 | 文件锁 `%LOCALAPPDATA%\gate-ai-trader\instance.lock`，重复启动直接退出 |
 | 守护 | `watchdog.ps1`（计划任务每分钟）检查 `watchdog.heartbeat`，超 60s 未更新则重启 |
+| 待机与恢复 | Windows 后端运行时临时阻止自动睡眠，允许熄屏，不改电源计划。事件循环中断超过 30 秒后阻止新开仓、丢弃旧策略信号，重连行情和私有流，检查当前交易环境时钟/认证、对账、行情新鲜度与 K 线回填；失败自动重试。`/health/ready` 的 `channels.sleep_prevented`、`resume_stage` 显示请求结果及恢复阶段。不能阻止手动睡眠、合盖或关机。 |
 | 日志 | `.run\logs\`（stdout/stderr 重定向，无应用内文件日志）；`watchdog.ps1` 按大小轮转：自身 2 MB、应用日志 50 MB，保留 3 份归档。运行中的日志文件受 Windows 共享锁保护，只能重启后归档 |
 | 启动脚本 | `start-all.ps1` / `stop-all.ps1`（一键，默认后台无窗口）；单独调试用 `start-backend.ps1` / `start-gold-backend.ps1` / `start-frontend.ps1` |
 
@@ -88,7 +89,7 @@
 | `gate-ws-feed` | 常驻 | Gate 公有 WS（ticker + K 线） |
 | `private_feed` | 常驻 | Gate 私有 WS（orders/positions/usertrades） |
 | `stop_monitor` | 0.2s + 1s REST | 本地止损/止盈判定（取最保守价） |
-| `trading_orchestrator` | 事件驱动 | 消费事件队列：AI → 风控 → 下单 |
+| `trading_orchestrator` | 事件驱动 | 自动信号先核对杠杆、订单数、持仓数、单品种和总敞口是否容纳最小订单；不足时 `SKIPPED_PRECHECK`，不消耗 AI 预算。通过后仍执行 AI → 完整风控 → 下单。决策快照展示限制项、模型错误分类与耗时，不记录异常正文。 |
 | `reconcile` 循环 | 30–300s（默认 60s） | 周期对账、超时撤限价单、权益同步、保证金监控 |
 | `liq 监控` | `liq_monitor_interval_sec`（默认 5s，≥1） | 逐仓位强平距离评估，必要时自动降仓 |
 | `watchdog_hb` | 15s | 写心跳、检查 NewsIntel Runtime、必要时重同步时钟 |

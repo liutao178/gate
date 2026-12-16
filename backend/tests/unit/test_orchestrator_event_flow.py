@@ -26,13 +26,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from app.core import fill_ingest
+from app.core import fill_ingest, power_guard
 from app.core import notifier as notifier_module
 from app.core import reconciler as recon_mod
 from app.core import trading_orchestrator as orch
 from app.core.clock import utcnow
 from app.core.gate_client import gate_client
-from app.core.openai_agent import AgentResult
+from app.core.openai_agent import AgentResult, OpenAIAgent
 from app.core.position_closer import close_position_market
 from app.core.shared_bus import MarketEvent, bus
 from app.core.stop_monitor import StopMonitor
@@ -206,6 +206,102 @@ async def test_no_signal_records_audit_and_stops():
     assert [(a, r) for a, r, _ in snap.actions] == [("NO_SIGNAL", None)]
     assert snap.orders == []
     assert snap.positions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symbol, expected", [("BTC_USDT", "POSITION_CAP"), ("ETH_USDT", "POSITION_CAP")])
+async def test_minimum_order_too_large_skips_ai(symbol, expected):
+    async with orch_env() as (session, settings, Session):
+        settings.account_equity_usdt = Decimal("47.86")
+        strategy = await _add_strategy(session, enable_ai_filter=True, symbol=symbol)
+        event = _signal_event(strategy.id)
+        event.symbol = symbol
+        event.snapshot["indicators"]["close"] = 45612 if symbol == "BTC_USDT" else 1411
+        if symbol == "BTC_USDT":
+            session.add(Position(
+                strategy_id=strategy.id, symbol=symbol, side="LONG", quantity=Decimal("2"),
+                entry_price=Decimal("45612"), contract_multiplier=Decimal("0.0001"), status="OPEN",
+                market_type="futures", execution_mode="DRY_RUN", stop_loss_price=Decimal("43940"),
+            ))
+            await session.commit()
+        meta = {"contract_multiplier": "0.0001" if symbol == "BTC_USDT" else "0.01", "min_qty": "1"}
+        with patch.object(gate_client, "get_market_meta", return_value=meta), patch.object(orch.openai_agent, "judge") as judge:
+            await orch.trading_orchestrator._handle_event(event)
+            judge.assert_not_awaited()
+        async with Session() as check:
+            audit = (await check.scalars(select(AuditLog))).one()
+            assert audit.ai_status == "SKIPPED_PRECHECK" and audit.ai_approved is None
+            assert audit.indicators_snapshot["capacity_check"]["limit"] == expected
+            assert (await check.get(SystemSetting, settings.id)).ai_calls_used_today == 0
+            assert not (await _snapshot(check)).orders
+
+
+@pytest.mark.asyncio
+async def test_ai_timeout_is_identifiable_without_error_body():
+    async with orch_env() as (session, settings, Session):
+        settings.openai_api_key_enc = "test-only"
+        settings.ai_failure_policy = "REJECT"
+        strategy = await _add_strategy(session, enable_ai_filter=True)
+        with patch.object(orch, "openai_agent", OpenAIAgent()), patch("openai.AsyncOpenAI") as client:
+            client.return_value.chat.completions.create = AsyncMock(side_effect=TimeoutError("private-body"))
+            await orch.trading_orchestrator._handle_event(_signal_event(strategy.id))
+        async with Session() as check:
+            audit = (await check.scalars(select(AuditLog))).one()
+            assert audit.final_action == "AI_REJECTED"
+            assert audit.indicators_snapshot["ai_failure"]["code"] == "AI_TIMEOUT"
+            assert "private-body" not in str(audit.indicators_snapshot)
+            assert not (await _snapshot(check)).orders
+
+
+@pytest.mark.asyncio
+async def test_resume_requires_auth_reconcile_and_market_then_rejects_stale_signal():
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):
+        strategy = await _add_strategy(session, enable_ai_filter=True)
+        event = _signal_event(strategy.id)
+        bus.loop_tick = time.time() - 3600
+        bus.trading_ready = True
+        assert not bus.status_snapshot()["trading_ready"]
+        assert (await orch.risk_guard.evaluate_close(session, settings, symbol=event.symbol)).approved
+        with (
+            patch.object(power_guard, "SessionLocal", Session),
+            patch.object(power_guard.market_feed, "resume") as reconnect,
+            patch.object(power_guard.private_feed, "stop"),
+            patch.object(power_guard.private_feed, "start"),
+            patch.object(gate_client, "probe_mode_credentials", return_value={"ok": False}) as probe,
+            patch.object(power_guard.reconciler, "run", return_value={"ok": False}) as reconcile,
+            patch.object(orch.openai_agent, "judge") as judge,
+        ):
+            await power_guard._tick()
+            assert bus.resume_stage == "CLOCK_AND_AUTH"
+            reconcile.assert_not_awaited()
+            probe.return_value = {"ok": True, "time_sync": {"ok": True, "severity": "OK", "offset_ms": 1}}
+            await power_guard._tick()
+            assert bus.resume_stage == "RECONCILE" and not bus.reconcile_ok
+            reconcile.return_value = {"ok": True}
+            bus.market_source = "gate-ws"
+            bus.open_blocked_stale_market = False
+            bus.kline_backfill = {"done": False}
+            await power_guard._tick()
+            assert bus.resume_stage == "MARKET_WARMUP"
+            bus.kline_backfill = {"done": True}
+            await power_guard._tick()
+            assert not bus.resume_blocked() and bus.resume_blocked(event.received_at)
+            reconnect.assert_awaited_once()
+            await orch.trading_orchestrator._handle_event(event)
+            judge.assert_not_awaited()
+            async with Session() as check:
+                assert (await _snapshot(check)).actions == [("RISK_REJECTED", "RESUME_REQUIRED", "SKIPPED_PRECHECK")]
+
+
+@pytest.mark.asyncio
+async def test_sleep_request_restores_previous_state_even_on_error():
+    with patch.object(power_guard, "_execution_state", return_value=0x80000000) as setter:
+        with pytest.raises(RuntimeError, match="shutdown"):
+            async with power_guard.power_guard():
+                assert bus.sleep_prevented
+                raise RuntimeError("shutdown")
+        assert [call.args[0] for call in setter.call_args_list] == [0x80000001, 0x80000000]
+        assert not bus.sleep_prevented
 
 
 @pytest.mark.asyncio

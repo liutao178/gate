@@ -183,6 +183,16 @@ class MarketFeed:
                     pass
         self._backfill_task = None
 
+    async def resume(self) -> None:
+        await self.stop()
+        self._reset_market_buffers("resume")
+        self._last_price_ok_ms = self._last_ws_msg_ms = 0
+        self._ws_next_attempt_ts = 0.0
+        bus.price_ts_ms.clear()
+        bus.kline_backfill = {}
+        bus.open_blocked_stale_market = True
+        await self.start()
+
     async def _stop_ws(self) -> None:
         self._ws_mode_active = False
         if self._conn is not None:

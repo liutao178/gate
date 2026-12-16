@@ -4,6 +4,7 @@ import { formatDateTime } from "../utils/datetime";
 import { fmtPct, fmtPrice, fmtPriceAuto } from "../utils/number";
 import {
   AI_STATUS_LABEL,
+  RISK_REASON_LABEL,
   FINAL_ACTION_LABEL,
   FINAL_ACTION_TONE,
   SIGNAL_LABEL,
@@ -587,6 +588,11 @@ export default function DecisionSnapshotModal({ snap, onClose }: Props) {
                     ) : null}
                   </KV>
                 </div>
+                {ind?.ai_failure?.code && (
+                  <KV name="调用失败">
+                    {label(AI_STATUS_LABEL, ind.ai_failure.code)} · {ind.ai_failure.latency_ms} ms
+                  </KV>
+                )}
                 {snap.ai_reasoning ? (
                   <div
                     style={{
@@ -624,6 +630,14 @@ export default function DecisionSnapshotModal({ snap, onClose }: Props) {
                 <KV name="原因">
                   {snap.risk_reason ? <ReasonText value={String(snap.risk_reason)} /> : <Dim>未记录原因</Dim>}
                 </KV>
+                {ind?.capacity_check?.limit && (
+                  <KV name="限制项">{label(RISK_REASON_LABEL, ind.capacity_check.limit)}</KV>
+                )}
+                {ind?.capacity_check?.remaining != null && (
+                  <KV name="剩余 / 最少需要 (USDT)">
+                    {Number(ind.capacity_check.remaining).toFixed(4)} / {Number(ind.capacity_check.minimum_notional).toFixed(4)}
+                  </KV>
+                )}
               </div>
             ) : (
               <Dim>

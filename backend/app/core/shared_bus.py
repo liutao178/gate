@@ -106,6 +106,10 @@ class SharedStateBus:
         # 30s: with the default 60s cycle the dashboard used to show "reconcile dead" half the time.
         self.reconcile_interval_sec: int = 60
         self.watchdog_heartbeat_ms: int = 0
+        self.sleep_prevented = False
+        self.loop_tick = 0.0
+        self.resume_stage = ""
+        self.resume_cutoff = 0.0
         self.market_source: str = "mock"
         # Tracked symbols whose quote is older than `max_market_data_age_ms`, but only among the
         # ones we could actually open on. Listed so the dashboard can name the culprit instead of
@@ -243,11 +247,20 @@ class SharedStateBus:
         )
         return True
 
+    def resume_blocked(self, received_at: float | None = None) -> bool:
+        return bool(
+            self.resume_stage
+            or (self.loop_tick and not 0 <= time.time() - self.loop_tick <= 30)
+            or (received_at is not None and self.resume_cutoff and received_at <= self.resume_cutoff)
+        )
+
     def status_snapshot(self) -> dict:
         now = int(time.time() * 1000)
         return {
             "boot_stage": self.boot_stage,
-            "trading_ready": self.trading_ready,
+            "trading_ready": self.trading_ready and not self.resume_blocked(),
+            "sleep_prevented": self.sleep_prevented,
+            "resume_stage": self.resume_stage,
             "market_source": self.market_source,
             "stale_symbols": list(self.stale_symbols),
             "kline_progress": {k: dict(v) for k, v in self.kline_progress.items()},

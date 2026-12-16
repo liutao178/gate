@@ -97,6 +97,12 @@ export const TRIGGER_SOURCE_LABEL: LabelMap = {
 
 /** `audit_logs.ai_status`：AI 这一步有没有真的发生。 */
 export const AI_STATUS_LABEL: LabelMap = {
+  SKIPPED_PRECHECK: "前置风控拦截，未调用 AI",
+  AI_TIMEOUT: "模型请求超时",
+  AI_CIRCUIT: "模型熔断中",
+  AI_NO_KEY: "未配置密钥",
+  AI_INVALID_RESPONSE: "模型返回格式异常",
+  AI_CONNECTION: "模型连接失败",
   OK: "AI 已研判",
   LOCAL_RULES: "本地规则替代",
   MOCK: "模拟研判",
@@ -106,6 +112,15 @@ export const AI_STATUS_LABEL: LabelMap = {
 
 /** 风控拒绝码（`RiskGuard` / NewsIntel）→ 原因。 */
 export const RISK_REASON_LABEL: LabelMap = {
+  RESUME_REQUIRED: "唤醒检查未完成或信号已过期",
+  MAX_LEVERAGE: "超过杠杆上限",
+  MAX_POSITIONS: "已达持仓数量上限",
+  MAX_OPEN_ORDERS: "已达挂单数量上限",
+  DAILY_ORDERS: "已达当日订单上限",
+  POSITION_CAP: "单品种剩余额度不足",
+  TOTAL_CAP: "总持仓额度不足",
+  EXPOSURE_MULTIPLE: "敞口倍数限制",
+  RISK_BUDGET: "风险预算不足以交易最小数量",
   OK: "通过",
   KILL_SWITCH: "紧急停止开关已打开",
   RECONCILE_REQUIRED: "与交易所对账未通过",

@@ -27,6 +27,11 @@ class RiskDecision:
     leverage: Decimal | None = None  # set when RiskGuard lowered the requested leverage (docs §23.5)
 
 
+def position_notional(position: Position) -> Decimal:
+    price = bus.latest_marks.get(position.symbol) or bus.latest_prices.get(position.symbol) or position.entry_price
+    return abs(Decimal(str(price or 0)) * Decimal(position.quantity or 0) * Decimal(position.contract_multiplier or 1))
+
+
 def stop_distance_limits(settings: SystemSetting) -> tuple[Decimal, Decimal]:
     return (
         Decimal(getattr(settings, "min_stop_distance_pct", None) or "0.003"),
@@ -55,6 +60,61 @@ class RiskGuard:
             return RiskDecision(False, "KILL_SWITCH")
         return RiskDecision(True, "OK")
 
+    async def _count_limits(self, session: AsyncSession, settings: SystemSetting, open_count: int) -> RiskDecision | None:
+        max_pos = int(settings.max_open_positions or 2)
+        if open_count >= max_pos:
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={
+                "limit": "MAX_POSITIONS", "open_count": open_count, "max_positions": max_pos,
+            })
+        pending = await session.scalar(
+            select(func.count()).select_from(TradeOrder)
+            .where(TradeOrder.status.in_(["SUBMITTING", "ACKNOWLEDGED", "OPEN", "NEW", "PARTIALLY_FILLED"]))
+        )
+        max_orders = int(settings.max_open_orders or 20)
+        if (pending or 0) >= max_orders:
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={
+                "limit": "MAX_OPEN_ORDERS", "max_open_orders": max_orders, "pending": pending,
+            })
+        today = await session.scalar(
+            select(func.count()).select_from(TradeOrder).where(TradeOrder.created_at >= settings_day_start(settings))
+        )
+        daily = int(settings.max_orders_per_day or 100)
+        if (today or 0) >= daily:
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={
+                "limit": "DAILY_ORDERS", "max_orders_per_day": daily, "orders_today": today,
+            })
+        return None
+
+    async def precheck_capacity(
+        self, session: AsyncSession, settings: SystemSetting, *, positions: list[Position], symbol: str,
+        entry: Decimal, target_leverage: Decimal, meta: dict[str, Any],
+    ) -> RiskDecision | None:
+        if target_leverage > settings.max_leverage:
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"limit": "MAX_LEVERAGE"})
+        blocked = await self._count_limits(session, settings, len(positions))
+        if blocked:
+            return blocked
+        equity = Decimal(settings.account_equity_usdt)
+        minimum = max(
+            entry * Decimal(str(meta.get("contract_multiplier", 1))) * Decimal(str(meta.get("min_qty", "0.001"))),
+            Decimal(settings.min_notional_usdt or "5"),
+        )
+        held = sum(position_notional(position) for position in positions if position.symbol == symbol)
+        total = sum(position_notional(position) for position in positions)
+        total_cap = equity * Decimal(settings.max_total_notional_pct or 0)
+        limits = {
+            "POSITION_CAP": equity * Decimal(settings.max_position_notional_pct) - held,
+            "EXPOSURE_MULTIPLE": equity * Decimal(settings.max_exposure_multiple or "3"),
+        }
+        if total_cap > 0:
+            limits["TOTAL_CAP"] = total_cap - total
+        for limit, remaining in limits.items():
+            if minimum > remaining:
+                return RiskDecision(False, "EXPOSURE_EXCEEDED", details={
+                    "limit": limit, "minimum_notional": str(minimum), "remaining": str(remaining),
+                })
+        return None
+
     async def evaluate_open(
         self,
         session: AsyncSession,
@@ -82,6 +142,9 @@ class RiskGuard:
         # 1) Kill switch
         if settings.kill_switch:
             return RiskDecision(False, "KILL_SWITCH")
+
+        if bus.resume_blocked():
+            return RiskDecision(False, "RESUME_REQUIRED")
 
         if not bus.reconcile_ok and settings.execution_mode != "DRY_RUN":
             return RiskDecision(False, "RECONCILE_REQUIRED")
@@ -136,7 +199,7 @@ class RiskGuard:
             return RiskDecision(False, "DUAL_PLUS_FORBIDDEN")
 
         if target_leverage > settings.max_leverage:
-            return RiskDecision(False, "EXPOSURE_EXCEEDED")
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"limit": "MAX_LEVERAGE"})
 
         # 4) Price validity
         px = Decimal(entry_price)
@@ -167,28 +230,10 @@ class RiskGuard:
         open_count = await session.scalar(
             select(func.count()).select_from(Position).where(Position.status.in_(["OPEN", "OPENING"]))
         )
-        max_pos = int(settings.max_open_positions or 2)
-        if (open_count or 0) >= max_pos:
-            return RiskDecision(False, "EXPOSURE_EXCEEDED")
-
-        pending_orders = await session.scalar(
-            select(func.count())
-            .select_from(TradeOrder)
-            .where(TradeOrder.status.in_(["SUBMITTING", "ACKNOWLEDGED", "OPEN", "NEW", "PARTIALLY_FILLED"]))
-        )
-        max_open_orders = int(getattr(settings, "max_open_orders", None) or 20)
-        if (pending_orders or 0) >= max_open_orders:
-            return RiskDecision(
-                False, "EXPOSURE_EXCEEDED", details={"max_open_orders": max_open_orders, "pending": int(pending_orders or 0)}
-            )
-
-        day_start = settings_day_start(settings)  # trading-day boundary in settings.trading_day_timezone
-        orders_today = await session.scalar(
-            select(func.count()).select_from(TradeOrder).where(TradeOrder.created_at >= day_start)
-        )
-        max_orders = int(getattr(settings, "max_orders_per_day", None) or 100)
-        if (orders_today or 0) >= max_orders:
-            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"max_orders_per_day": max_orders})
+        blocked = await self._count_limits(session, settings, open_count or 0)
+        if blocked:
+            return blocked
+        day_start = settings_day_start(settings)
 
         last_order_ts = await session.scalar(
             select(func.max(TradeOrder.created_at)).where(TradeOrder.symbol == symbol)
@@ -301,8 +346,7 @@ class RiskGuard:
             mk = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol)
             mult_p = Decimal(str(p.contract_multiplier or 1))
             qty_p = Decimal(str(p.quantity or 0))
-            ref_px = Decimal(str(mk)) if mk else Decimal(str(p.entry_price or 0))
-            open_notional += abs(ref_px * qty_p * mult_p)
+            open_notional += position_notional(p)
             if mk:
                 diff = (Decimal(str(mk)) - Decimal(str(p.entry_price))) * (1 if p.side == "LONG" else -1)
                 unrealised += diff * qty_p * mult_p
@@ -383,7 +427,7 @@ class RiskGuard:
         raw_qty = risk_budget / (stop_distance * contract_multiplier)
         qty = (raw_qty / qty_step).to_integral_value(rounding=ROUND_DOWN) * qty_step
         if qty < min_qty:
-            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"raw_qty": str(raw_qty)})
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"limit": "RISK_BUDGET", "raw_qty": str(raw_qty)})
 
         notional = qty * entry_price * contract_multiplier
         max_mult = Decimal(getattr(settings, "max_exposure_multiple", None) or "3")
@@ -395,15 +439,7 @@ class RiskGuard:
         # A per-position cap must include what the symbol already holds. On 2026-12-15 two
         # 56-contract entries (each inside the 250 USDT cap) produced a 112-contract position = 49%
         # of equity — the check only looked at the new order.
-        held_notional = Decimal("0")
-        for p in open_positions:
-            if p.symbol != symbol:
-                continue
-            mk_p = bus.latest_marks.get(p.symbol) or bus.latest_prices.get(p.symbol)
-            ref_px = Decimal(str(mk_p)) if mk_p else Decimal(str(p.entry_price or 0))
-            held_notional += abs(
-                ref_px * Decimal(str(p.quantity or 0)) * Decimal(str(p.contract_multiplier or 1))
-            )
+        held_notional = sum(position_notional(position) for position in open_positions if position.symbol == symbol)
         pos_cap = equity * Decimal(settings.max_position_notional_pct)
         headroom = pos_cap - held_notional
         if notional > headroom:
@@ -422,6 +458,7 @@ class RiskGuard:
                     False,
                     "EXPOSURE_EXCEEDED",
                     details={
+                        "limit": "POSITION_CAP",
                         "raw_qty": str(raw_qty),
                         "clamped_qty": str(qty),
                         "position_cap": str(pos_cap),
@@ -440,6 +477,7 @@ class RiskGuard:
                 False,
                 "EXPOSURE_EXCEEDED",
                 details={
+                    "limit": "TOTAL_CAP",
                     "total_notional": str(open_notional + notional),
                     "max_total_notional": str(total_cap),
                 },

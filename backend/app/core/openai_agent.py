@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, Optional
 
+import httpx
+from pydantic import ValidationError
+
 from app.config import AI_PROVIDER_PRESETS
 from app.core.notifier import notifier
 from app.core.risk_guard import stop_distance_limits
@@ -27,6 +30,19 @@ class AgentResult:
     estimated_cost_usd: Decimal = Decimal("0")
     error_code: Optional[str] = None
     raw_text: Optional[str] = None
+
+
+def _failure_code(exc: Exception) -> str:
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or type(exc).__name__ == "APITimeoutError":
+        return "AI_TIMEOUT"
+    if isinstance(exc, (json.JSONDecodeError, ValidationError, IndexError)):
+        return "AI_INVALID_RESPONSE"
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return f"AI_HTTP_{status}"
+    if isinstance(exc, httpx.TransportError) or type(exc).__name__ == "APIConnectionError":
+        return "AI_CONNECTION"
+    return "AI_UNAVAILABLE"
 
 
 def _mask_decode_key(settings: SystemSetting) -> Optional[str]:
@@ -137,7 +153,7 @@ class OpenAIAgent:
                 ai_model=model,
                 ai_status="AI_UNAVAILABLE",
                 latency_ms=0.0,
-                error_code="AI_UNAVAILABLE",
+                error_code="AI_CIRCUIT",
             )
 
         if not api_key:
@@ -164,7 +180,7 @@ class OpenAIAgent:
                 ai_model=model,
                 ai_status="AI_UNAVAILABLE",
                 latency_ms=0.0,
-                error_code="AI_UNAVAILABLE",
+                error_code="AI_NO_KEY",
             )
 
         # The model used to receive raw indicators only, with no hint of what it was judging. So it
@@ -201,15 +217,16 @@ class OpenAIAgent:
         try:
             from openai import AsyncOpenAI
 
-            client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout_s)
-            resp = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                ],
-                response_format={"type": "json_object"},
-            )
+            async with httpx.AsyncClient(trust_env=False, timeout=timeout_s) as transport:
+                client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout_s, http_client=transport)
+                resp = await client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                    response_format={"type": "json_object"},
+                )
             latency = (time.perf_counter() - started) * 1000
             text = resp.choices[0].message.content or "{}"
             data = json.loads(text)
@@ -266,7 +283,7 @@ class OpenAIAgent:
                 ai_model=model,
                 ai_status="AI_UNAVAILABLE",
                 latency_ms=latency,
-                error_code="AI_UNAVAILABLE",
+                error_code=_failure_code(exc),
             )
 
     async def test_connectivity(self, settings: SystemSetting) -> dict[str, Any]:
@@ -286,16 +303,13 @@ class OpenAIAgent:
         try:
             from openai import AsyncOpenAI
 
-            client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=settings.openai_base_url,
-                timeout=timeout_s,
-            )
-            resp = await client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": "ping"}],
-                max_tokens=5,
-            )
+            async with httpx.AsyncClient(trust_env=False, timeout=timeout_s) as transport:
+                client = AsyncOpenAI(
+                    api_key=api_key, base_url=settings.openai_base_url, timeout=timeout_s, http_client=transport,
+                )
+                resp = await client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": "ping"}], max_tokens=5,
+                )
             _ = resp.choices[0].message.content
             return {
                 "ok": True,
@@ -310,7 +324,7 @@ class OpenAIAgent:
                 "provider": provider,
                 "model": model,
                 "latency_ms": round((time.perf_counter() - started) * 1000, 2),
-                "error": str(exc),
+                "error": _failure_code(exc),
             }
 
 

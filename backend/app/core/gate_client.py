@@ -1002,6 +1002,9 @@ class GateClient:
         else:
             await self._throttle(cancel=False, min_ms=int(payload.get("write_min_ms") or 20))
 
+        if req.op == "place_order" and not payload.get("reduce_only") and bus.resume_blocked(req.created_at):
+            return {"ok": False, "status": "REJECTED", "error_code": "RESUME_REQUIRED"}
+
         if mode in {"TESTNET", "LIVE"} and payload.get("mock_market"):
             return {
                 "ok": False,

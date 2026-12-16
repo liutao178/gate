@@ -24,6 +24,7 @@ from app.core.gate_client import gate_client
 from app.core.market_feed import market_feed
 from app.core.news_intel import news_intel_runtime
 from app.core.notifier import notifier
+from app.core.power_guard import power_guard
 from app.core.private_feed import private_feed
 from app.core.reconciler import reconciler
 from app.core.shared_bus import bus
@@ -137,7 +138,8 @@ async def lifespan(app: FastAPI):
                 )
         await session.commit()
     bus.touch_watchdog()
-    yield
+    async with power_guard():
+        yield
     await news_intel_runtime.stop()
     await trading_orchestrator.stop()
     await stop_monitor.stop()

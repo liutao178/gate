@@ -18,7 +18,7 @@ from app.core.openai_agent import openai_agent
 from app.core.pnl import evaluate_margin, update_equity_peak
 from app.core.position_closer import cancel_entry_protection, close_position_market
 from app.core.reconciler import reconciler
-from app.core.risk_guard import risk_guard
+from app.core.risk_guard import RiskDecision, risk_guard
 from app.core.shared_bus import HardStop, MarketEvent, bus
 from app.core.strategy_engine import suggest_stops
 from app.core.time_sync import time_sync
@@ -557,6 +557,12 @@ class TradingOrchestrator:
                 await session.commit()
                 return
 
+            if event.event_type != "MANUAL_TEST" and bus.resume_blocked(event.received_at):
+                await self._reject_precheck(
+                    session, st, run, event, direction, indicators, stage, RiskDecision(False, "RESUME_REQUIRED")
+                )
+                return
+
             # Opt-in reverse-signal exit (strategy param `exit_on_reverse_signal`, default False — matches backtest).
             # Closing is a protective/discretionary exit: goes through evaluate_close (kill switch only, never News).
             if (
@@ -648,6 +654,10 @@ class TradingOrchestrator:
                 return
 
             if st.enable_ai_filter and not ai_approved:
+                if ai_result and ai_result.error_code:
+                    indicators = {**indicators, "ai_failure": {
+                        "code": ai_result.error_code, "latency_ms": round(ai_result.latency_ms),
+                    }}
                 session.add(
                     AuditLog(
                         strategy_id=st.id,
@@ -777,6 +787,9 @@ class TradingOrchestrator:
             stage["risk"] = {"approved": risk.approved, "reason": risk.reason, "qty": str(risk.quantity)}
 
             if not risk.approved:
+                if risk.reason == "EXPOSURE_EXCEEDED":
+                    stage["risk"]["details"] = risk.details
+                    indicators = {**indicators, "capacity_check": risk.details}
                 if risk.reason == "STOP_INVALID":
                     stop_check = {
                         "entry_price": str(entry),
@@ -803,6 +816,9 @@ class TradingOrchestrator:
                         ai_provider=ai_result.ai_provider if ai_result else None,
                         ai_model=ai_result.ai_model if ai_result else None,
                         ai_status=ai_result.ai_status if ai_result else None,
+                        prompt_tokens=ai_result.prompt_tokens if ai_result else None,
+                        completion_tokens=ai_result.completion_tokens if ai_result else None,
+                        estimated_cost_usd=ai_result.estimated_cost_usd if ai_result else None,
                         risk_approved=False,
                         risk_reason=risk.reason,
                         final_action="RISK_REJECTED",
@@ -930,6 +946,20 @@ class TradingOrchestrator:
                     eff_leverage=eff_leverage,
                 )
             )
+    async def _reject_precheck(self, session, st, run, event, direction, indicators, stage, decision: RiskDecision):
+        session.add(AuditLog(
+            strategy_id=st.id, symbol=st.symbol, trigger_source=event.source, signal_direction=direction,
+            indicators_snapshot={**indicators, "capacity_check": decision.details}, ai_status="SKIPPED_PRECHECK",
+            risk_approved=False, risk_reason=decision.reason, final_action="RISK_REJECTED", run_id=event.run_id,
+        ))
+        if run:
+            run.status = "SUCCEEDED"
+            run.stage_summary_json = {**stage, "risk": {
+                "approved": False, "reason": decision.reason, "details": decision.details, "precheck": True,
+            }}
+            run.finished_at = utcnow()
+        await session.commit()
+
     async def _apply_ai_filter(
         self, session, settings, st, run, event, direction, indicators, stage
     ) -> tuple[bool, bool, Any]:
@@ -981,6 +1011,20 @@ class TradingOrchestrator:
 
             self._ai_inflight += 1
             try:
+                held = list((await session.scalars(
+                    select(Position).where(Position.status.in_(["OPEN", "OPENING"]))
+                )).all())
+                if event.event_type != "MANUAL_TEST" and not settings.kill_switch:
+                    meta = await gate_client.get_market_meta(st.symbol, settings=settings)
+                    blocked = await risk_guard.precheck_capacity(
+                        session, settings, positions=held, symbol=st.symbol, meta=meta,
+                        entry=Decimal(str(indicators.get("close") or bus.latest_prices.get(st.symbol) or 0)),
+                        target_leverage=Decimal(st.target_leverage),
+                    )
+                    if blocked:
+                        self._ai_last_by_symbol[st.symbol] = time.time()
+                        await self._reject_precheck(session, st, run, event, direction, indicators, stage, blocked)
+                        return False, False, None
                 funding = await gate_client.get_funding(settings, st.symbol)
                 positions = [
                     {
@@ -988,11 +1032,7 @@ class TradingOrchestrator:
                         "side": p.side,
                         "qty": str(p.quantity),
                     }
-                    for p in (
-                        await session.scalars(
-                            select(Position).where(Position.status.in_(["OPEN", "OPENING"]))
-                        )
-                    ).all()
+                    for p in held
                 ]
                 ai_result = await openai_agent.judge(
                     settings,
@@ -1018,6 +1058,8 @@ class TradingOrchestrator:
 
             stage["ai"] = {
                 "status": ai_result.ai_status,
+                "error_code": ai_result.error_code,
+                "latency_ms": round(ai_result.latency_ms),
                 "source": ai_result.ai_source,
                 "provider": ai_result.ai_provider,
                 "model": ai_result.ai_model,
@@ -1036,6 +1078,8 @@ class TradingOrchestrator:
             reason = None
             if d.settings.kill_switch:
                 reason = "KILL_SWITCH"
+            elif bus.resume_blocked(d.event.received_at):
+                reason = "RESUME_REQUIRED"
             elif d.settings.execution_mode != d.order.execution_mode:
                 reason = "EXECUTION_MODE_CHANGED"
             elif d.settings.execution_mode != "DRY_RUN":
