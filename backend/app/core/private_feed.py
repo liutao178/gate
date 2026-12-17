@@ -165,9 +165,14 @@ class PrivateFeed:
                 except Exception:  # noqa: BLE001
                     continue
                 mode = st.execution_mode
-                if mode == "DRY_RUN" or (mode != "LIVE") != test_net:
+                prefix = "gate_testnet_" if test_net else "gate_live_"
+                credentials_changed = (
+                    getattr(st, prefix + "api_key_enc") != api_key
+                    or getattr(st, prefix + "api_secret_enc") != api_secret
+                )
+                if mode == "DRY_RUN" or (mode != "LIVE") != test_net or credentials_changed:
                     logger.warning(
-                        "private WS host changed (test_net=%s, mode=%s); reconnecting", test_net, mode
+                        "private WS environment or credentials changed (test_net=%s, mode=%s); reconnecting", test_net, mode
                     )
                     self._reconnect_requested = True
                     try:

@@ -420,6 +420,8 @@ class GateClient:
         if settings.execution_mode == "DRY_RUN":
             return list(self._mock_positions)
         rows = await self._request(settings, "GET", f"/futures/{self.SETTLE}/positions", auth=True)
+        if not isinstance(rows, list):
+            raise ValueError("Invalid position snapshot")
         out: list[dict[str, Any]] = []
         for p in rows or []:
             size = Decimal(str(p.get("size") or 0))
@@ -563,7 +565,18 @@ class GateClient:
         rows = await self._request(
             settings, "GET", f"/futures/{self.SETTLE}/orders", query=query, auth=True
         )
+        if not isinstance(rows, list):
+            raise ValueError("Invalid order snapshot")
         return list(rows or [])
+
+    async def list_open_conditionals(self, settings: SystemSetting, symbol: str) -> list[dict[str, Any]]:
+        rows = await self._request(
+            settings, "GET", f"/futures/{self.SETTLE}/price_orders",
+            query={"contract": symbol, "status": "open", "limit": 100}, auth=True,
+        )
+        if not isinstance(rows, list):
+            raise ValueError("Invalid conditional order snapshot")
+        return rows
 
     async def list_finished_orders(
         self, settings: SystemSetting, symbol: str, *, limit: int = 100

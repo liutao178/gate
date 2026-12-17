@@ -424,6 +424,7 @@ class TradingOrchestrator:
                 select(Position).where(
                     Position.symbol == symbol,
                     Position.side == side,
+                    Position.entry_order_id == client_order_id,
                     Position.status.in_(["OPEN", "OPENING"]),
                 )
             )
@@ -618,6 +619,14 @@ class TradingOrchestrator:
                         run.finished_at = utcnow()
                     await session.commit()
                     return  # do not flip into a new position on the same event
+
+            if event.event_type != "MANUAL_TEST" and not settings.kill_switch and settings.execution_mode != "DRY_RUN":
+                conflict = await self._entry_conflict(session, st.symbol)
+                if conflict:
+                    await self._reject_precheck(
+                        session, st, run, event, direction, indicators, stage, RiskDecision(False, conflict)
+                    )
+                    return
 
             # AI filter
             proceed, ai_approved, ai_result = await self._apply_ai_filter(
@@ -867,23 +876,6 @@ class TradingOrchestrator:
             eff_leverage = risk.leverage or Decimal(st.target_leverage)
             if risk.leverage is not None and risk.leverage != Decimal(st.target_leverage):
                 stage["leverage_lowered"] = {"from": str(st.target_leverage), "to": str(eff_leverage)}
-            lev = await gate_client.set_leverage(settings, st.symbol, eff_leverage)
-            if not lev.get("ok"):
-                session.add(
-                    AuditLog(
-                        strategy_id=st.id,
-                        symbol=st.symbol,
-                        trigger_source=event.source,
-                        signal_direction=direction,
-                        risk_approved=False,
-                        risk_reason="LEVERAGE_SET_FAILED",
-                        final_action="RISK_REJECTED",
-                        run_id=event.run_id,
-                    )
-                )
-                await session.commit()
-                return
-
             # Intent-first: persist before any exchange write
             intent = OrderIntent(
                 client_order_id=client_order_id,
@@ -1071,6 +1063,36 @@ class TradingOrchestrator:
 
         return True, ai_approved, ai_result
 
+    async def _entry_conflict(self, session, symbol: str, own_id: str = "") -> str | None:
+        if await session.scalar(select(Position.id).where(
+            Position.symbol == symbol, Position.status != "CLOSED",
+        ).limit(1)) is not None:
+            return "SYMBOL_OCCUPIED"
+        if await session.scalar(select(OrderIntent.id).where(
+            OrderIntent.symbol == symbol, OrderIntent.client_order_id != own_id,
+            OrderIntent.status.notin_(["FILLED", "FAILED", "CANCELED"]),
+        ).limit(1)) is not None:
+            return "SYMBOL_PENDING"
+        if await session.scalar(select(TradeOrder.id).where(
+            TradeOrder.symbol == symbol, TradeOrder.client_order_id != own_id,
+            TradeOrder.exec_channel == "GATE_API",
+            TradeOrder.status.notin_(["FILLED", "FAILED", "CANCELED", "REJECTED", "EXPIRED"]),
+        ).limit(1)) is not None:
+            return "SYMBOL_PENDING"
+        return None
+
+    async def _exchange_conflict(self, settings, symbol: str) -> str | None:
+        try:
+            if await gate_client.list_open_orders(settings, symbol=symbol):
+                return "SYMBOL_PENDING"
+            if await gate_client.list_open_conditionals(settings, symbol):
+                return "RESIDUAL_PROTECTION_ORDER"
+            if any(row["symbol"] == symbol for row in await gate_client.get_positions(settings)):
+                return "SYMBOL_OCCUPIED"
+        except Exception:
+            return "OWNERSHIP_UNVERIFIED"
+        return None
+
     async def _execute_entry(self, d: _EntryDraft) -> None:
         """Keep exchange snapshots out of the gap between a fill and its protection commit."""
         async with bus.entry_reconcile_lock:
@@ -1087,6 +1109,29 @@ class TradingOrchestrator:
                     reason = "TRADE_REJECTED_MOCK_MARKET"
                 elif not bus.reconcile_ok:
                     reason = "RECONCILE_REQUIRED"
+            if not reason and d.settings.execution_mode != "DRY_RUN":
+                reason = await self._entry_conflict(d.session, d.strategy.symbol, d.client_order_id)
+            if not reason and d.settings.execution_mode != "DRY_RUN":
+                reason = await self._exchange_conflict(d.settings, d.strategy.symbol)
+            if not reason:
+                try:
+                    leverage = await gate_client.set_leverage(d.settings, d.strategy.symbol, d.eff_leverage)
+                except Exception:
+                    leverage = {}
+                if not leverage.get("ok"):
+                    reason = "LEVERAGE_SET_FAILED"
+            if not reason:
+                await d.session.refresh(d.settings, ["execution_mode", "mock_market", "kill_switch"])
+                if d.settings.kill_switch:
+                    reason = "KILL_SWITCH"
+                elif d.settings.execution_mode != d.order.execution_mode:
+                    reason = "EXECUTION_MODE_CHANGED"
+                elif bus.resume_blocked(d.event.received_at):
+                    reason = "RESUME_REQUIRED"
+                elif d.settings.execution_mode != "DRY_RUN" and (not bus.reconcile_ok or d.settings.mock_market):
+                    reason = "RECONCILE_REQUIRED"
+                elif bus.open_blocked_stale_market:
+                    reason = "MARKET_STALE"
             if reason:
                 d.intent.status = "FAILED"
                 d.intent.last_error = reason
@@ -1336,7 +1381,6 @@ class TradingOrchestrator:
             )
         )
         st.last_run_at = utcnow()
-        st.total_trades += 1 if final_action == "ORDER_PLACED" else 0
         if run:
             run.status = "SUCCEEDED"
             run.stage_summary_json = stage
@@ -1353,6 +1397,13 @@ class TradingOrchestrator:
             if not pos or pos.status not in {"OPEN", "OPENING"}:
                 return
             snap = event.snapshot or {}
+            if event.symbol != pos.symbol or (snap.get("version") is not None and snap["version"] != pos.stop_version):
+                return
+            if await session.scalar(select(Position.id).where(
+                Position.symbol == pos.symbol, Position.id != pos.id, Position.status != "CLOSED",
+            ).limit(1)) is not None:
+                bus.reconcile_ok = False
+                return
             is_tp = str(snap.get("reason") or "STOP_LOSS").upper() == "TAKE_PROFIT"
             hint = snap.get("mark")
             res = await close_position_market(

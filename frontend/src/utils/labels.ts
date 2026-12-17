@@ -112,6 +112,10 @@ export const AI_STATUS_LABEL: LabelMap = {
 
 /** 风控拒绝码（`RiskGuard` / NewsIntel）→ 原因。 */
 export const RISK_REASON_LABEL: LabelMap = {
+  SYMBOL_OCCUPIED: "同品种已有仓位，禁止叠加或反向开仓",
+  SYMBOL_PENDING: "同品种存在未完成订单或交易意图",
+  RESIDUAL_PROTECTION_ORDER: "同品种仍有条件单，禁止开仓",
+  OWNERSHIP_UNVERIFIED: "无法核实交易所仓位或订单归属",
   RESUME_REQUIRED: "唤醒检查未完成或信号已过期",
   MAX_LEVERAGE: "超过杠杆上限",
   MAX_POSITIONS: "已达持仓数量上限",

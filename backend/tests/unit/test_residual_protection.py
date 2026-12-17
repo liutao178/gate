@@ -93,7 +93,10 @@ async def test_prefix_scan_cancels_the_pair_and_a_rearm_stop(monkeypatch):
     cancelled: list[str] = []
 
     async def fake_open(_settings: Any, _symbol: str):
+        if cancelled:
+            return [("666", "t-rsl-80")]
         return [
+            ("666", "t-rsl-80"),
             ("111", "t-sl-t-gat-abcdef"),   # recorded stop
             ("222", "t-tp-t-gat-abcdef"),   # recorded tp
             ("333", "t-rsl-8"),             # re-arm, never recorded

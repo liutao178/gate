@@ -22,10 +22,12 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from app.api.settings import put_settings
 from app.core import fill_ingest, power_guard
 from app.core import notifier as notifier_module
 from app.core import reconciler as recon_mod
@@ -33,7 +35,7 @@ from app.core import trading_orchestrator as orch
 from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.openai_agent import AgentResult, OpenAIAgent
-from app.core.position_closer import close_position_market
+from app.core.position_closer import _confirmed_net, close_position_market
 from app.core.shared_bus import MarketEvent, bus
 from app.core.stop_monitor import StopMonitor
 from app.models import (
@@ -48,7 +50,7 @@ from app.models import (
     TradeFill,
     TradeOrder,
 )
-from app.schemas import AgentDecisionSchema
+from app.schemas import AgentDecisionSchema, SettingsUpdate
 
 
 async def _fake_meta(symbol: str, settings: Any = None) -> dict[str, Any]:
@@ -305,6 +307,130 @@ async def test_sleep_request_restores_previous_state_even_on_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["gate_testnet_api_key", "gate_testnet_api_secret", "gate_testnet_base_url"])
+async def test_account_change_cannot_reuse_position_or_probe_new_account(field):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, _):
+        settings.gate_testnet_api_key_enc = "test-only-original"
+        position = Position(symbol="BTC_USDT", side="SHORT", quantity=Decimal(2), execution_mode="TESTNET")
+        session.add(position)
+        await session.commit()
+        with patch.object(gate_client, "health_check") as probe:
+            with pytest.raises(HTTPException) as error:
+                await put_settings(SettingsUpdate(execution_mode="TESTNET", **{field: "test-only-change"}), session)
+            assert error.value.status_code == 409
+            probe.assert_not_awaited()
+        assert settings.gate_testnet_api_key_enc == "test-only-original"
+        assert position.quantity == 2
+        with pytest.raises(HTTPException) as error:
+            await put_settings(SettingsUpdate(execution_mode="DRY_RUN"), session)
+        assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_account_change_cannot_bypass_history_in_dry_run():
+    async with orch_env() as (session, settings, _):
+        session.add(TradeOrder(client_order_id="previous", symbol="BTC_USDT", side="SELL",
+                               execution_mode="TESTNET", status="FILLED"))
+        await session.commit()
+        with pytest.raises(HTTPException) as error:
+            await put_settings(SettingsUpdate(gate_testnet_api_key="other-test-only"), session)
+        assert error.value.status_code == 409
+        assert settings.gate_testnet_api_key_enc is None
+
+
+@pytest.mark.asyncio
+async def test_new_account_is_probed_before_commit_and_needs_reconcile():
+    async with orch_env() as (session, settings, _):
+        async def probe(candidate):
+            assert candidate.execution_mode == "TESTNET"
+            assert candidate.gate_testnet_api_key_enc == "test-only-key"
+            assert candidate.gate_testnet_api_secret_enc == "test-only-secret"
+            return {"ok": True, "status": "VERIFIED"}
+
+        with patch.object(gate_client, "health_check", probe):
+            await put_settings(SettingsUpdate(execution_mode="TESTNET", gate_testnet_api_key="test-only-key",
+                                              gate_testnet_api_secret="test-only-secret"), session)
+        assert not bus.reconcile_ok and not bus.trading_ready
+        assert settings.equity_peak_usdt is None
+        await put_settings(SettingsUpdate(gate_testnet_api_key="test-only-key"), session)
+        with pytest.raises(HTTPException) as error:
+            await put_settings(SettingsUpdate(gate_testnet_api_key="other-test-only"), session)
+        assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+async def test_single_mode_other_owner_blocks_entry_before_ai(side):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):
+        original = await _add_strategy(session)
+        candidate = await _add_strategy(session, enable_ai_filter=True)
+        session.add(Position(strategy_id=original.id, symbol="BTC_USDT", execution_mode="TESTNET",
+                             quantity=112, side=side, status="OPEN"))
+        await session.commit()
+        with patch.object(orch.openai_agent, "judge") as judge, patch.object(gate_client, "set_leverage") as leverage:
+            await orch.trading_orchestrator._handle_event(_signal_event(candidate.id))
+            judge.assert_not_awaited()
+            leverage.assert_not_awaited()
+        async with Session() as check:
+            assert await check.scalar(select(AuditLog.risk_reason)) == "SYMBOL_OCCUPIED"
+            assert not (await _snapshot(check)).orders
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["SYMBOL_OCCUPIED", "RESIDUAL_PROTECTION_ORDER", "OWNERSHIP_UNVERIFIED"])
+async def test_single_mode_remote_conflict_prevents_exchange_writes(monkeypatch, reason):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):
+        strategy = await _add_strategy(session)
+        monkeypatch.setattr(gate_client, "get_funding", AsyncMock(return_value={}))
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "get_positions", AsyncMock(return_value=[{"symbol": strategy.symbol}]))
+        conditionals = AsyncMock(return_value=[{"id": "old"}] if reason == "RESIDUAL_PROTECTION_ORDER" else [])
+        if reason == "OWNERSHIP_UNVERIFIED":
+            conditionals.side_effect = TimeoutError()
+        monkeypatch.setattr(gate_client, "list_open_conditionals", conditionals)
+        with patch.object(gate_client, "place_order") as submit, patch.object(gate_client, "set_leverage") as leverage:
+            await orch.trading_orchestrator._handle_event(_signal_event(strategy.id))
+            submit.assert_not_awaited()
+            leverage.assert_not_awaited()
+        async with Session() as check:
+            assert await check.scalar(select(OrderIntent.status)) == "FAILED"
+            assert await check.scalar(select(TradeOrder.last_error_code)) == reason
+
+
+@pytest.mark.asyncio
+async def test_missing_position_cannot_rebind_to_next_long(monkeypatch):
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):
+        pos = Position(symbol="BTC_USDT", side="LONG", quantity=2, status="OPEN", execution_mode="TESTNET")
+        session.add(pos)
+        await session.commit()
+        remote = AsyncMock(return_value=[])
+        monkeypatch.setattr(gate_client, "get_positions", remote)
+        monkeypatch.setattr(gate_client, "get_position_close", AsyncMock(return_value=[]))
+        monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
+        monkeypatch.setattr(orch.notifier, "emit", AsyncMock())
+        for rows in ([], [], [{"symbol": pos.symbol, "side": "LONG", "quantity": "112"}]):
+            remote.return_value = rows
+            assert not (await recon_mod.reconciler.run())["ok"]
+        async with Session() as check:
+            stored = await check.get(Position, pos.id)
+            assert stored.quantity == 2 and stored.status == "RECONCILIATION_REQUIRED"
+            assert pos.id not in bus.hard_stops
+
+
+@pytest.mark.asyncio
+async def test_gate_net_requires_same_order_and_position(monkeypatch):
+    pos = Position(symbol="BTC_USDT", side="LONG", quantity=112, exchange_position_id="gate-open:100")
+    history = dict(contract=pos.symbol, text="t-fst-test", order_id=42, side="long", max_size=112,
+                   first_open_time=100, pnl="-0.47183545")
+    monkeypatch.setattr(gate_client, "get_position_close", AsyncMock(return_value=[history]))
+    settings = SystemSetting(execution_mode="TESTNET")
+    assert await _confirmed_net(settings, pos, "t-fst-test", "42") == Decimal("-0.47183545")
+    assert await _confirmed_net(settings, pos, "t-fst-test", "43") is None
+    history["first_open_time"] = 101
+    assert await _confirmed_net(settings, pos, "t-fst-test", "42") is None
+
+
+@pytest.mark.asyncio
 async def test_ai_budget_exhausted_rejects_before_order():
     async with orch_env() as (session, settings, Session):
         st = await _add_strategy(session, enable_ai_filter=True)
@@ -430,7 +556,8 @@ async def test_entry_protection_and_fills_survive_concurrent_reconcile(monkeypat
     async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, _settings, Session):
         strategy = await _add_strategy(session)
         remote = [{"symbol": "BTC_USDT", "side": "LONG", "quantity": "3.333", "entry_price": "100"}]
-        snapshots = AsyncMock(return_value=remote)
+        snapshots = AsyncMock(return_value=[])
+        monkeypatch.setattr(gate_client, "list_open_conditionals", AsyncMock(return_value=[]))
         rearm = AsyncMock(return_value={"ok": True, "id": "duplicate"})
         monkeypatch.setattr(gate_client, "get_positions", snapshots)
         monkeypatch.setattr(gate_client, "list_open_orders", AsyncMock(return_value=[]))
@@ -441,6 +568,9 @@ async def test_entry_protection_and_fills_survive_concurrent_reconcile(monkeypat
         pending = []
 
         async def place_order(settings, **params):
+            snapshots.assert_awaited_once()
+            snapshots.return_value = remote
+            snapshots.reset_mock()
             trade["text"] = params["client_order_id"]
             if arrival != "REST_FIRST":
                 assert await fill_ingest.ingest_user_trades([trade]) == 1

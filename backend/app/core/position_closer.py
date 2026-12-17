@@ -80,19 +80,12 @@ def _position_order_prefixes(pos: Position) -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-async def _open_conditional_orders(settings: Any, symbol: str) -> list[tuple[str, str]]:
-    """(id, text) for open conditional orders on `symbol`. Best-effort: [] on any failure."""
+async def _open_conditional_orders(settings: Any, symbol: str) -> list[tuple[str, str]] | None:
     try:
-        rows = await gate_client._request(
-            settings,
-            "GET",
-            f"/futures/{gate_client.SETTLE}/price_orders",
-            query={"contract": symbol, "status": "open"},
-            auth=True,
-        )
+        rows = await gate_client.list_open_conditionals(settings, symbol)
     except Exception as exc:  # noqa: BLE001 - a listing failure must not break the close path
         log.warning("conditional order listing failed for %s: %s", symbol, exc)
-        return []
+        return None
     out: list[tuple[str, str]] = []
     for row in rows or []:
         if not isinstance(row, dict):
@@ -115,14 +108,19 @@ async def cancel_residual_protection(
             targets.append(str(oid))
     # Plus anything on the exchange that carries this position's text prefix but was never recorded.
     prefixes = _position_order_prefixes(pos)
-    for oid, text in await _open_conditional_orders(settings, pos.symbol):
+    for oid, text in await _open_conditional_orders(settings, pos.symbol) or []:
         if not oid or oid in skip or oid in targets:
             continue
-        if text and text.startswith(prefixes):
+        if text in prefixes:
             log.info("cancelling unrecorded conditional %s (%s) for position #%s", oid, text, pos.id)
             targets.append(oid)
 
     failed = await _cancel_conditionals(settings, targets)
+    remaining = await _open_conditional_orders(settings, pos.symbol)
+    if remaining is None:
+        failed.append("UNVERIFIED")
+    else:
+        failed = [oid for oid, text in remaining if oid not in skip and (oid in targets or text in prefixes)]
     if failed:
         await notifier.emit(
             event_key="RESIDUAL_PROTECTION_ORDER",
@@ -175,8 +173,8 @@ async def cancel_entry_protection(settings: Any, order: Any) -> list[str]:
     cid = str(getattr(order, "client_order_id", "") or "")
     if cid:
         prefixes = (f"t-sl-{cid[:12]}", f"t-tp-{cid[:12]}")
-        for oid, text in await _open_conditional_orders(settings, str(order.symbol)):
-            if oid and oid not in targets and text and text.startswith(prefixes):
+        for oid, text in await _open_conditional_orders(settings, str(order.symbol)) or []:
+            if oid and oid not in targets and text in prefixes:
                 targets.append(oid)
     if not targets:
         return []
@@ -191,6 +189,18 @@ async def cancel_entry_protection(settings: Any, order: Any) -> list[str]:
             payload={"client_order_id": order.client_order_id, "order_ids": failed},
         )
     return failed
+
+
+async def retire_position(session, settings, pos: Position, skip_ids: Iterable[str] = ()) -> None:
+    pos.status = "CLOSED"
+    pos.closed_at = pos.closed_at or utcnow()
+    bus.hard_stops.pop(pos.id, None)
+    stops = await session.scalars(select(PositionStop).where(
+        PositionStop.position_id == pos.id, PositionStop.status == "ACTIVE",
+    ))
+    for stop in stops:
+        stop.status = "CLOSED"
+    await cancel_residual_protection(settings, pos, skip_ids)
 
 
 async def finalize_close(
@@ -265,29 +275,20 @@ async def finalize_close(
     st = await session.get(Strategy, pos.strategy_id) if pos.strategy_id else None
     if st is not None:
         st.realized_pnl = Decimal(str(st.realized_pnl or 0)) + pnl
-        if full and Decimal(str(pos.realized_pnl)) > 0:
-            st.win_trades = int(st.win_trades or 0) + 1
+        if full:
+            st.total_trades = int(st.total_trades or 0) + 1
+            if Decimal(str(pos.realized_pnl)) > 0:
+                st.win_trades = int(st.win_trades or 0) + 1
 
     if settings.execution_mode == "DRY_RUN":
         settings.account_equity_usdt = Decimal(str(settings.account_equity_usdt or 0)) + pnl
         update_equity_peak(settings)
 
     if full:
-        pos.status = "CLOSED"
         pos.exit_price = exit_d
         pos.close_reason = reason[:48]
         pos.closed_at = now
-        bus.hard_stops.pop(pos.id, None)
-        stops = (
-            await session.scalars(
-                select(PositionStop).where(
-                    PositionStop.position_id == pos.id, PositionStop.status == "ACTIVE"
-                )
-            )
-        ).all()
-        for ps in stops:
-            ps.status = "CLOSED"
-        await cancel_residual_protection(settings, pos, skip_cancel_ids)
+        await retire_position(session, settings, pos, skip_cancel_ids)
 
     session.add(
         AuditLog(
@@ -355,6 +356,26 @@ def _fallback_price(pos: Position) -> Decimal:
     return Decimal(str(px)) if px else Decimal(str(pos.entry_price))
 
 
+async def _confirmed_net(settings, pos: Position, client_id: str, exchange_id: str | None) -> Decimal | None:
+    if settings.execution_mode == "DRY_RUN" or not exchange_id or pos.realized_pnl:
+        return None
+    try:
+        for row in await gate_client.get_position_close(settings, pos.symbol):
+            if (row.get("text") != client_id or str(row.get("order_id")) != str(exchange_id)
+                    or row.get("contract") != pos.symbol or row.get("side") != pos.side.lower()):
+                continue
+            if pos.exchange_position_id and f"gate-open:{row.get('first_open_time')}" != pos.exchange_position_id:
+                continue
+            if abs(Decimal(str(row["max_size"]))) != pos.quantity:
+                continue
+            net = Decimal(str(row["pnl"]))
+            if net.is_finite():
+                return net
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return None
+    return None
+
+
 async def close_position_market(
     session: Any,
     settings: Any,
@@ -420,6 +441,7 @@ async def close_position_market(
             await _check_close_slippage(
                 settings, pos, exit_price, Decimal(str(exit_hint)) if exit_hint else _fallback_price(pos)
             )
+        net = await _confirmed_net(settings, pos, cid, result.get("exchange_order_id"))
         async with bus.fill_ingest_lock:
             await session.refresh(order)
             await session.refresh(intent)
@@ -433,7 +455,7 @@ async def close_position_market(
                 intent.exchange_order_id = order.exchange_order_id
                 pnl = await finalize_close(
                     session, settings, pos, exit_price=exit_price, reason=reason, order=order,
-                    channel=channel, fee=Decimal(str(order.fee_amount or 0)),
+                    channel=channel, fee=Decimal(str(order.fee_amount or 0)), pnl_override=net,
                 )
             await session.commit()
         return {"ok": True, "pnl": pnl, "exit_price": exit_price, "order": order, "result": result}

@@ -11,7 +11,7 @@ from app.core.clock import utcnow
 from app.core.gate_client import gate_client
 from app.core.notifier import notifier
 from app.core.pnl import compute_pnl
-from app.core.position_closer import finalize_close, resolve_multiplier
+from app.core.position_closer import finalize_close, resolve_multiplier, retire_position
 from app.core.shared_bus import HardStop, bus
 from app.database import SessionLocal, get_system_settings
 from app.models import OrderIntent, Position, PositionStop, ReconciliationRun, Strategy, TradeOrder
@@ -142,6 +142,7 @@ class Reconciler:
                 local_q = local_q.where(Position.symbol == symbol)
             local_positions = (await session.scalars(local_q)).all()
             local_keys = {(p.symbol, p.side) for p in local_positions}
+            occupied = {pos.symbol for pos in local_positions}
 
             for pos in local_positions:
                 if bus.close_intent_locks[pos.id].locked():
@@ -150,6 +151,26 @@ class Reconciler:
                     continue
                 key = (pos.symbol, pos.side)
                 remote = remote_by_key.get(key)
+                opened = int(((remote or {}).get("raw") or {}).get("open_time") or 0)
+                identity = f"gate-open:{opened}" if opened else None
+                ambiguous = (
+                    sum(other.symbol == pos.symbol for other in local_positions) > 1
+                    or (identity and pos.exchange_position_id and pos.exchange_position_id != identity)
+                    or (opened and opened > pos.opened_at.replace(tzinfo=timezone.utc).timestamp() + 5)
+                    or (remote is not None and pos.close_reason == "OWNERSHIP_UNVERIFIED")
+                )
+                if ambiguous:
+                    drift += 1
+                    actions.append({"action": "OWNERSHIP_UNVERIFIED", "symbol": pos.symbol, "position_id": pos.id})
+                    bus.hard_stops.pop(pos.id, None)
+                    pos.status = "RECONCILIATION_REQUIRED"
+                    pos.close_reason = "OWNERSHIP_UNVERIFIED"
+                    await notifier.emit(
+                        event_key="RECONCILE_DRIFT", level="P0", title="仓位归属冲突",
+                        message=f"{pos.symbol} #{pos.id} 无法确认归属，禁止绑定与自动平仓，请核查交易所保护单",
+                        dedupe_key=f"ownership:{pos.id}",
+                    )
+                    continue
                 if remote is None:
                     # Exchange-side SL/TP (or liquidation / manual close) may have closed it: book it, do NOT
                     # treat as drift and do NOT pause the strategy.
@@ -157,8 +178,10 @@ class Reconciler:
                     if resolved is not None:
                         actions.append(resolved)
                         continue
-                if remote is None and pos.status in {"OPEN", "OPENING", "CLOSING"}:
+                if remote is None:
+                    bus.hard_stops.pop(pos.id, None)
                     pos.status = "RECONCILIATION_REQUIRED"
+                    pos.close_reason = "OWNERSHIP_UNVERIFIED"
                     drift += 1
                     actions.append({"action": "LOCAL_WITHOUT_REMOTE", "symbol": pos.symbol, "side": pos.side})
                     if pos.strategy_id:
@@ -176,6 +199,8 @@ class Reconciler:
                         # nothing to flatten: the exchange already has no position
                         actions.append({"action": "AUTO_FLATTEN_SKIPPED_NO_REMOTE", "symbol": pos.symbol})
                 elif remote is not None:
+                    if identity:
+                        pos.exchange_position_id = identity
                     remote_qty = Decimal(str(remote.get("quantity") or 0))
                     if remote_qty != pos.quantity:
                         pos.quantity = remote_qty
@@ -213,6 +238,10 @@ class Reconciler:
                 if symbol and key[0] != symbol:
                     continue
                 if key not in local_keys:
+                    if key[0] in occupied:
+                        drift += 1
+                        actions.append({"action": "OWNERSHIP_UNVERIFIED", "symbol": key[0]})
+                        continue
                     adopted = await self._try_adopt_orphan(session, settings, key[0], key[1], remote)
                     if adopted is not None:
                         actions.append(
@@ -317,6 +346,11 @@ class Reconciler:
                 continue
             if t < opened_ts or str(row.get("side") or "").lower() != want_side:
                 continue
+            first_open = int(row.get("first_open_time") or 0)
+            if first_open and pos.exchange_position_id and pos.exchange_position_id != f"gate-open:{first_open}":
+                continue
+            if first_open and first_open > opened_ts + 10:
+                continue
             # The exchange's close row echoes the client order id of the close we sent. If we
             # already have that order, this fill is booked; taking it again is a double count.
             row_text = str(row.get("text") or "")
@@ -346,10 +380,8 @@ class Reconciler:
                 # The close we booked locally already covers the exchange row. Do NOT book it
                 # again, but make sure a race that left the position OPEN doesn't turn into a
                 # drift alarm: mark it closed without touching any PnL.
-                if pos.status in {"OPEN", "OPENING"}:
-                    pos.status = "CLOSED"
-                    pos.closed_at = pos.closed_at or utcnow()
-                    pos.close_reason = pos.close_reason or "EXCHANGE_CLOSED"
+                pos.close_reason = "EXCHANGE_CLOSED"
+                await retire_position(session, settings, pos)
                 return {
                     "action": "CLOSE_ALREADY_BOOKED",
                     "symbol": pos.symbol,
@@ -440,6 +472,7 @@ class Reconciler:
                 .where(
                     TradeOrder.symbol == symbol,
                     TradeOrder.side == order_side,
+                    TradeOrder.execution_mode == settings.execution_mode,
                     TradeOrder.exec_channel == "GATE_API",
                     TradeOrder.created_at >= since,
                     TradeOrder.stop_loss.isnot(None),
@@ -452,6 +485,10 @@ class Reconciler:
         ).all()
         chosen: Optional[TradeOrder] = None
         for o in cands:
+            opened = int((remote.get("raw") or {}).get("open_time") or 0)
+            submitted = (o.submitted_at or o.created_at).replace(tzinfo=timezone.utc).timestamp()
+            if opened and (opened < submitted - 5 or opened > submitted + max(60, settings.open_limit_timeout_seconds or 15) + 5):
+                continue
             if o.status == "SUBMITTING" and o.submitted_at and (now - o.submitted_at).total_seconds() < 60:
                 continue  # orchestrator is still processing this order's response
             linked = await session.scalar(
@@ -503,6 +540,7 @@ class Reconciler:
             protection_order_id=str(stop_id) if stop_id else None,
             take_profit_order_id=str(tp_id) if tp_id else None,
             entry_order_id=chosen.client_order_id,
+            exchange_position_id=f"gate-open:{opened}" if opened else None,
             contract_multiplier=Decimal(str(prot.get("contract_multiplier") or "1")),
             stop_version=1,
             last_reconciled_at=now,

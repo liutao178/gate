@@ -899,7 +899,7 @@ async def _reconciler_books_exchange_take_profit() -> None:
             assert p.status == "CLOSED" and p.close_reason == "TAKE_PROFIT_EXCHANGE"
             assert Decimal(p.realized_pnl) == Decimal("20") and Decimal(p.exit_price) == Decimal("110")
             assert strategy.status == "RUNNING", "exchange SL/TP must not pause the strategy"
-            assert Decimal(strategy.realized_pnl) == Decimal("20") and strategy.win_trades == 1
+            assert Decimal(strategy.realized_pnl) == Decimal("20") and strategy.win_trades == strategy.total_trades == 1
         assert cancelled == ["p-sl"], cancelled
         assert not [e for e in emitted if e["event_key"] == "RECONCILE_DRIFT"]
 
@@ -959,13 +959,15 @@ async def _reconciler_does_not_double_book_a_close_we_already_booked() -> None:
                 "short_price": "98",
             }
         ]
+        cancelled = []
         with _patch_exchange(
-            positions=[], price_orders={"p-sl": {"status": "open"}}, history=hist
+            positions=[], price_orders={"p-sl": {"status": "open"}}, history=hist, cancelled=cancelled
         ):
             result = await recon_mod.reconciler.run(trigger="PERIODIC")
 
         assert result["ok"], result
         assert [a["action"] for a in result["actions"]] == ["CLOSE_ALREADY_BOOKED"]
+        assert cancelled == ["p-sl"]
         async with Session() as chk:
             p = await chk.get(Position, pid)
             assert p.status == "CLOSED" and p.close_reason
@@ -1031,6 +1033,7 @@ async def _reconciler_adopts_late_filled_entry() -> None:
         old = utcnow() - timedelta(minutes=5)
         s.add(TradeOrder(
             client_order_id="t-gat-late1", strategy_id=st.id, symbol="BTC_USDT", side="BUY",
+            execution_mode="TESTNET",
             exec_channel="GATE_API", quantity=Decimal("3"), price=Decimal("100"),
             stop_loss=Decimal("95"), take_profit=Decimal("110"), status="ACKNOWLEDGED",
             submitted_at=old, created_at=old,
@@ -1077,6 +1080,7 @@ async def _reconciler_adoption_rearms_dead_stop() -> None:
         old = utcnow() - timedelta(minutes=5)
         s.add(TradeOrder(
             client_order_id="t-gat-late2", symbol="BTC_USDT", side="BUY", exec_channel="GATE_API",
+            execution_mode="TESTNET",
             quantity=Decimal("3"), price=Decimal("100"), stop_loss=Decimal("95"), status="CANCELED",
             submitted_at=old, created_at=old, protection_json={"stop_order_id": "dead"},
         ))
@@ -1093,6 +1097,11 @@ async def _reconciler_adoption_rearms_dead_stop() -> None:
 
 async def _reconciler_unmatched_orphan_alerts_and_optionally_flattens() -> None:
     async with env(execution_mode="TESTNET", mock_market=False) as (s, settings, Session):
+        s.add(TradeOrder(
+            client_order_id="t-gat-other-mode", symbol="BTC_USDT", side="BUY", execution_mode="DRY_RUN",
+            quantity=Decimal("3"), price=Decimal("100"), stop_loss=Decimal("95"), status="FILLED",
+        ))
+        await s.commit()
         with capture_notifier() as emitted, _patch_exchange(positions=[REMOTE_LONG], price_orders={}):
             result = await recon_mod.reconciler.run(trigger="PERIODIC")
         assert not result["ok"] and result["drift_count"] == 1

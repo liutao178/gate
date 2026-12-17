@@ -5,14 +5,16 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import AI_PROVIDER_PRESETS, GATE_CANCEL_MAX_RPS, GATE_WRITE_MAX_RPS
 from app.core.gate_client import gate_client
 from app.core.openai_agent import openai_agent
+from app.core.reconciler import TERMINAL_INTENT
 from app.core.shared_bus import bus
 from app.database import get_db, get_system_settings
-from app.models import AuditLog
+from app.models import AuditLog, OrderIntent, Position, Strategy, SystemSetting, TradeOrder
 from app.schemas import ApiResponse, SettingsOut, SettingsUpdate
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -142,6 +144,38 @@ async def get_settings(db: AsyncSession = Depends(get_db)) -> ApiResponse:
     return ApiResponse(request_id=_rid(), data=settings_to_out(row).model_dump(mode="json"))
 
 
+async def _guard_account_change(db: AsyncSession, row: SystemSetting, data: dict) -> None:
+    next_mode = data.get("execution_mode", row.execution_mode)
+    if next_mode not in {"TESTNET", "LIVE", "DRY_RUN"}:
+        raise HTTPException(status_code=400, detail="无效的交易环境")
+    for mode in ("TESTNET", "LIVE"):
+        prefix = f"gate_{mode.lower()}_"
+        changed = any(
+            data.get(prefix + field) and data[prefix + field] != getattr(row, prefix + field + "_enc")
+            for field in ("api_key", "api_secret")
+        )
+        base = prefix + "base_url"
+        if not changed and data.get(base, getattr(row, base)) == getattr(row, base):
+            continue
+        history = select(Position.id).where(Position.execution_mode == mode).union_all(
+            select(TradeOrder.id).where(TradeOrder.execution_mode == mode)
+        )
+        if await db.scalar(history.limit(1)) is not None:
+            raise HTTPException(status_code=409, detail=f"{mode} 已有交易记录，禁止直接更换账户。请先核对持仓、挂单并备份隔离历史。")
+        if mode == row.execution_mode and getattr(row, prefix + "api_key_enc"):
+            raise HTTPException(status_code=409, detail="不支持在当前交易环境热换密钥，请先暂停策略并切到 DRY_RUN。")
+    if next_mode == row.execution_mode:
+        return
+    for query in (
+        select(Strategy.id).where(Strategy.status == "RUNNING"),
+        select(Position.id).where(Position.status != "CLOSED"),
+        select(TradeOrder.id).where(TradeOrder.status.notin_(["FILLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED"])),
+        select(OrderIntent.id).where(OrderIntent.status.notin_(TERMINAL_INTENT)),
+    ):
+        if await db.scalar(query.limit(1)) is not None:
+            raise HTTPException(status_code=409, detail="存在运行中策略、持仓或未完结订单，禁止切换交易环境。")
+
+
 @router.put("", response_model=ApiResponse)
 async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db)) -> ApiResponse:
     row = await get_system_settings(db)
@@ -183,22 +217,31 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
                 detail="liq_target_distance_pct must be greater than liq_warn_distance_pct",
             )
 
+    if data.get("execution_mode") == "LIVE" and body.confirm_live != "CONFIRM LIVE":
+        raise HTTPException(status_code=400, detail="confirm_live must be 'CONFIRM LIVE'")
+    await _guard_account_change(db, row, data)
     next_mode = data.get("execution_mode", row.execution_mode)
+    for mode in ("testnet", "live"):
+        for suffix in ("api_key", "api_secret"):
+            field = f"gate_{mode}_{suffix}"
+            secret = data.pop(field, None)
+            if secret:
+                setattr(row, field + "_enc", secret)
+        base = f"gate_{mode}_base_url"
+        if base in data:
+            setattr(row, base, data.pop(base))
     # Testnet/Live always use real Gate market data; force mock off instead of 400.
     if next_mode in {"TESTNET", "LIVE"}:
         data["mock_market"] = False
 
-    if data.get("execution_mode") == "LIVE":
-        if body.confirm_live != "CONFIRM LIVE":
-            raise HTTPException(status_code=400, detail="confirm_live must be 'CONFIRM LIVE'")
-        # Temporarily apply mode for signed health probe
-        prev_mode = row.execution_mode
-        row.execution_mode = "LIVE"
+    if data.get("execution_mode") in {"LIVE", "TESTNET"}:
+        row.execution_mode = next_mode
         hc = await gate_client.health_check(row)
         if not hc.get("ok"):
-            row.execution_mode = prev_mode
-            raise HTTPException(status_code=400, detail=f"Gate not ready for LIVE: {hc.get('error')}")
+            await db.rollback()
+            raise HTTPException(status_code=400, detail=f"Gate not ready for {next_mode}: {hc.get('error')}")
         row.gate_status = hc.get("status", "UNVERIFIED")
+    if data.get("execution_mode") == "LIVE":
         db.add(
             AuditLog(
                 strategy_id=None,
@@ -210,15 +253,6 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
             )
         )
 
-    if data.get("execution_mode") == "TESTNET":
-        prev_mode = row.execution_mode
-        row.execution_mode = "TESTNET"
-        hc = await gate_client.health_check(row)
-        if not hc.get("ok"):
-            row.execution_mode = prev_mode
-            raise HTTPException(status_code=400, detail=f"Gate not ready for TESTNET: {hc.get('error')}")
-        row.gate_status = hc.get("status", "UNVERIFIED")
-
     if data.get("ai_provider") and data["ai_provider"] != row.ai_provider:
         preset = AI_PROVIDER_PRESETS.get(data["ai_provider"])
         if preset:
@@ -227,17 +261,9 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
             if "openai_model" not in data:
                 data["openai_model"] = preset["model"]
 
-    secret_fields = {
-        "openai_api_key": "openai_api_key_enc",
-        "gate_testnet_api_key": "gate_testnet_api_key_enc",
-        "gate_testnet_api_secret": "gate_testnet_api_secret_enc",
-        "gate_live_api_key": "gate_live_api_key_enc",
-        "gate_live_api_secret": "gate_live_api_secret_enc",
-    }
-    for src, dest in secret_fields.items():
-        if src in data and data[src]:
-            setattr(row, dest, data.pop(src))
-        data.pop(src, None)
+    openai_key = data.pop("openai_api_key", None)
+    if openai_key:
+        row.openai_api_key_enc = openai_key
     data.pop("confirm_live", None)
 
     for k, v in data.items():
@@ -259,6 +285,9 @@ async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db))
         row.equity_peak_usdt = row.account_equity_usdt
 
     await db.commit()
+    if row.execution_mode != orig_mode and row.execution_mode != "DRY_RUN":
+        bus.reconcile_ok = False
+        bus.trading_ready = False
     await db.refresh(row)
     bus.gate_status = getattr(row, "gate_status", None) or gate_client.status
     return ApiResponse(request_id=_rid(), data=settings_to_out(row).model_dump(mode="json"))
