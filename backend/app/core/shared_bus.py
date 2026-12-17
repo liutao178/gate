@@ -183,12 +183,15 @@ class SharedStateBus:
         self.latest_marks[symbol] = mark if mark is not None else last
         self.price_ts_ms[symbol] = int(time.time() * 1000)
 
-    def append_kline(self, key: str, candle: dict) -> None:
+    def append_kline(self, key: str, candle: dict) -> bool:
         buf = self.klines[key]
+        if buf and candle["ts"] < buf[-1]["ts"]:
+            return False
         if buf and buf[-1]["ts"] == candle["ts"]:
             buf[-1] = candle
         else:
             buf.append(candle)
+        return True
 
     def merge_klines(self, key: str, candles: list[dict]) -> int:
         """Merge ascending historical bars into the buffer; returns how many were accepted.
@@ -196,17 +199,7 @@ class SharedStateBus:
         Bars older than the buffer's last bar are dropped: the live feed already owns that range,
         and rewriting older history mid-session would silently move every indicator.
         """
-        buf = self.klines[key]
-        accepted = 0
-        for candle in candles:
-            if buf and candle["ts"] < buf[-1]["ts"]:
-                continue
-            if buf and candle["ts"] == buf[-1]["ts"]:
-                buf[-1] = candle
-            else:
-                buf.append(candle)
-            accepted += 1
-        return accepted
+        return sum(self.append_kline(key, candle) for candle in candles)
 
     def get_klines(self, symbol: str, timeframe: str) -> list[dict]:
         return list(self.klines[f"{symbol}:{timeframe}"])

@@ -622,7 +622,8 @@ class MarketFeed:
                             if candle["close"] <= 0:
                                 continue
                             key = f"{symbol}:{tf}"
-                            bus.append_kline(key, candle)
+                            if not bus.append_kline(key, candle):
+                                continue
                             # The ticker path also maintains this bar; hand it the real volume so the
                             # next tick does not publish a bar without one.
                             self._apply_candle_volume(key, candle["ts"], candle["volume"])

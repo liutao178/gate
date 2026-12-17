@@ -51,6 +51,17 @@ def feed() -> MarketFeed:
 
 
 # --------------------------------------------------------------------- merge_klines
+def test_live_kline_rejects_late_bar_but_updates_current_bar():
+    key = "BTC_USDT:15m"
+    previous, current = _bars(2, start=1797392700)
+    bus.append_kline(key, previous)
+    bus.append_kline(key, current)
+    assert not bus.append_kline(key, {**previous, "close": 123})
+    updated = {**current, "close": 40002}
+    assert bus.append_kline(key, updated)
+    assert bus.get_klines("BTC_USDT", "15m") == [previous, updated]
+
+
 def test_merge_klines_appends_ascending_history():
     bus.append_kline("BTC_USDT:15m", {"ts": 100, "close": 1})
     accepted = bus.merge_klines("BTC_USDT:15m", [{"ts": 200, "close": 2}, {"ts": 300, "close": 3}])

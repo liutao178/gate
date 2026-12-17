@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Card, Col, Progress, Row, Select, Space, Table, Tag, Typography, Button, message, Alert } from "antd";
-import { createChart, type IChartApi } from "lightweight-charts";
+import { createChart, type CandlestickData, type IChartApi, type UTCTimestamp } from "lightweight-charts";
 import { closePosition, getKlines } from "../api/client";
 import EventStream from "../components/EventStream";
 import { MARGIN_MODE_LABEL, POSITION_MODE_LABEL, SIGNAL_LABEL, label } from "../utils/labels";
@@ -9,13 +9,12 @@ import { useVenue } from "../venue/useVenue";
 
 /** Backend candle rows → lightweight-charts format. */
 function toCandles(data: any) {
-  return (data?.candles || []).map((c: any) => ({
-    time: c.ts as number,
-    open: c.open,
-    high: c.high,
-    low: c.low,
-    close: c.close,
-  }));
+  const bars = new Map<UTCTimestamp, CandlestickData<UTCTimestamp>>();
+  for (const { ts, open, high, low, close } of data?.candles || []) {
+    if (!Number.isFinite(ts)) continue;
+    bars.set(ts, { time: ts, open, high, low, close });
+  }
+  return Array.from(bars.values()).sort((left, right) => left.time - right.time);
 }
 
 /**
