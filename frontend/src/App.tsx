@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Layout, Menu, Segmented, Tag, Typography } from "antd";
 import {
   DashboardOutlined,
+  ExperimentOutlined,
   SettingOutlined,
   StockOutlined,
   FileSearchOutlined,
@@ -9,6 +10,7 @@ import {
 } from "@ant-design/icons";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import Dashboard from "./pages/Dashboard";
+import StrategyLab from "./pages/StrategyLab";
 import StrategyManager from "./pages/StrategyManager";
 import TradeLogs from "./pages/TradeLogs";
 import SystemSettings from "./pages/SystemSettings";
@@ -90,7 +92,7 @@ function Shell() {
         ? "settings"
         : loc.pathname.startsWith("/news")
           ? "news"
-          : "dashboard";
+          : loc.pathname === "/lab" ? "lab" : "dashboard";
 
   const newsEnforce =
     overview?.news_intel?.enforce_risk ?? ready?.news_intel?.enforce_risk ?? true;
@@ -156,7 +158,10 @@ function Shell() {
     { key: "dashboard", icon: <DashboardOutlined />, label: "交易总览" },
     { key: "strategies", icon: <StockOutlined />, label: "策略管理" },
     ...(venue === "gate"
-      ? [{ key: "news", icon: <AlertOutlined />, label: "消息情报" }]
+      ? [
+          { key: "lab", icon: <ExperimentOutlined />, label: "策略实验室" },
+          { key: "news", icon: <AlertOutlined />, label: "消息情报" },
+        ]
       : []),
     { key: "logs", icon: <FileSearchOutlined />, label: "流水审计" },
     { key: "settings", icon: <SettingOutlined />, label: "系统设置" },
@@ -164,7 +169,8 @@ function Shell() {
 
   return (
     <Layout style={{ minHeight: "100vh", background: "transparent" }}>
-      <Sider collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="dark">
+      <Sider collapsible collapsed={collapsed} onCollapse={setCollapsed} theme="dark"
+        breakpoint={selected === "lab" ? "lg" : undefined} collapsedWidth={selected === "lab" ? 0 : 80}>
         {/* <div style={{ padding: 16, fontWeight: 700 }}>{venue === "gold" ? "Gold AI" : "Gate AI"}</div> */}
         <Menu
           theme="dark"
@@ -174,6 +180,7 @@ function Shell() {
             const map: Record<string, string> = {
               dashboard: "/",
               strategies: "/strategies",
+              lab: "/lab",
               news: "/news",
               logs: "/logs",
               settings: "/settings",
@@ -183,7 +190,7 @@ function Shell() {
           items={menuItems}
         />
       </Sider>
-      <Layout>
+      <Layout className={selected === "lab" ? "lab-layout" : undefined}>
         <Header
           style={{
             background: "#fff",
@@ -285,6 +292,7 @@ function Shell() {
             <Routes>
               <Route path="/" element={<Dashboard />} />
               <Route path="/strategies" element={<StrategyManager />} />
+              {venue === "gate" && <Route path="/lab" element={<StrategyLab />} />}
               <Route path="/news" element={<NewsIntelPage />} />
               <Route path="/logs" element={<TradeLogs />} />
               <Route path="/settings" element={<SystemSettings />} />

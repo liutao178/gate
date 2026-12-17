@@ -1,3 +1,29 @@
+.lab-layout .page-wrap {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.lab-layout .page-wrap > * {
+  min-width: 0;
+}
+
+.lab-layout .ant-layout-header {
+  height: auto;
+  min-height: 64px;
+  line-height: normal;
+  flex-wrap: wrap;
+  padding-block: 12px;
+}
+
+@media (max-width: 600px) {
+  .lab-layout .page-wrap {
+    padding: 12px;
+  }
+
+  .lab-layout .ant-layout-header {
+    padding-left: 48px !important;
+  }
+}
+
 :root {
   --bg: #0f1419;
   --panel: #171d25;
