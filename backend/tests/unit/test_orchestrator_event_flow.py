@@ -377,6 +377,50 @@ async def test_single_mode_other_owner_blocks_entry_before_ai(side):
 
 
 @pytest.mark.asyncio
+async def test_occupied_signal_groups_only_same_bar_direction_strategy_and_position():
+    async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):
+        owner = await _add_strategy(session)
+        other = await _add_strategy(session)
+        position = Position(strategy_id=owner.id, symbol="BTC_USDT", execution_mode="TESTNET",
+                            quantity=112, side="LONG", status="OPEN")
+        session.add(position)
+        await session.commit()
+
+        async def send(strategy, bar_ts=900, direction="LONG", close=100):
+            event = _signal_event(strategy.id, signal=direction, source="STRATEGY_SIGNAL")
+            event.event_type = "SIGNAL"
+            event.snapshot["bar_ts"] = bar_ts
+            event.snapshot["indicators"]["close"] = close
+            await orch.trading_orchestrator._handle_event(event)
+            return event.received_at
+
+        with patch.object(orch.trading_orchestrator, "_apply_ai_filter", return_value=(False, False, None)) as ai:
+            await send(owner)
+            await send(other)
+            await send(owner, direction="SHORT")
+            last = await send(owner, close=101)
+            await send(owner, bar_ts=1800)
+            ai.assert_not_awaited()
+            position.status = "CLOSED"
+            await session.commit()
+            await send(owner, bar_ts=1800)
+            ai.assert_awaited_once()
+            session.add(Position(strategy_id=other.id, symbol="BTC_USDT", execution_mode="TESTNET",
+                                 quantity=35, side="SHORT", status="OPEN"))
+            await session.commit()
+            await send(owner, bar_ts=1800)
+            ai.assert_awaited_once()
+
+        async with Session() as check:
+            logs = (await check.scalars(select(AuditLog).order_by(AuditLog.id))).all()
+            assert all(log.risk_reason == "SYMBOL_OCCUPIED" and log.ai_status == "SKIPPED_PRECHECK" for log in logs)
+            assert [log.indicators_snapshot["repeat_count"] for log in logs] == [1, 0, 0, 0, 0]
+            assert logs[0].indicators_snapshot["close"] == 100
+            assert logs[0].indicators_snapshot["last_received_ms"] == int(last * 1000)
+            assert not (await _snapshot(check)).orders
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["SYMBOL_OCCUPIED", "RESIDUAL_PROTECTION_ORDER", "OWNERSHIP_UNVERIFIED"])
 async def test_single_mode_remote_conflict_prevents_exchange_writes(monkeypatch, reason):
     async with orch_env(execution_mode="TESTNET", mock_market=False) as (session, settings, Session):

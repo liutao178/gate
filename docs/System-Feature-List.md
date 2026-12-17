@@ -378,6 +378,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ```
 取策略 → 指标 → 信号 NONE? → 审计 NO_SIGNAL
 → [(可选)反向信号平仓]
+→ Testnet/Live 自动开仓预检：已有持仓或在途订单时跳过 AI
 → [AI 预算 → 节流 → 并发 → 资金费率 → AI 判定]
 → Testnet/Live 且 mock_market? → TRADE_REJECTED_MOCK_MARKET
 → AI 拒绝? → AI_REJECTED
@@ -390,6 +391,7 @@ qty         = floor(raw_qty / qty_step) × qty_step
 ```
 
 - ✅ 每 symbol 串行（`symbol_locks`）；所有分支写 `audit_logs`；编排器内部异常落审计 `ORCH_ERROR:<类型>`。
+- ✅ 自动策略的 `SYMBOL_OCCUPIED` 按策略版本、币种、方向、K 线和持仓 ID 合并。首条保留指标，后续更新 `indicators_snapshot.repeat_count`（不含首次）和 `last_received_ms`（Unix 毫秒）。重启后重新分组；每次仍查实时持仓，手动试运行、反向平仓与下单前复核不受影响。
 - ✅ `_handle_event` 负责 STOP 分流、信号和风控检查、意图落库；`_apply_ai_filter` 负责 AI 研判。`_execute_entry` 获得对账锁后复核执行模式、急停等开关，`_submit_entry` 发单，`_settle_entry` 合并响应与已收到的私有 WS 状态。
 
 ### 9.2 订单形态

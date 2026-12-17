@@ -718,7 +718,7 @@ class MarketFeed:
                         strategy_version=st.version,
                         exchange_event_time=now,
                         received_at=now,
-                        snapshot=result,
+                        snapshot={**result, "bar_ts": last_ts},
                         source="STRATEGY_SIGNAL",
                     ),
                     dedupe_key=dedupe,

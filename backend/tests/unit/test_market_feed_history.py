@@ -392,6 +392,14 @@ async def test_strategy_progress_exposes_warm_up(feed, monkeypatch):
     assert progress["eta_min"] == (NEEDED_BARS - 1) * 15  # 15m bars still to wait
     assert bus.status_snapshot()["kline_progress"]["BTC_USDT:15m"]["needed"] == NEEDED_BARS
 
+    candles = _bars(NEEDED_BARS)
+    bus.merge_klines("BTC_USDT:15m", candles)
+    monkeypatch.setattr(feed._rng, "random", lambda: 0.0)
+    monkeypatch.setattr(mf_mod, "evaluate_strategy", lambda *args: {"signal": "LONG"})
+    await feed._evaluate_strategies(_Session())
+    event = bus.event_queue.get_nowait()
+    assert event.snapshot["bar_ts"] == candles[-1]["ts"]
+
 
 # --------------------------------------------------------------------- live bar volume
 def test_ticker_bars_do_not_invent_volume(feed):

@@ -151,6 +151,7 @@ class SharedStateBus:
         self.rate_limit_hits_minute: int = 0
         self.close_intent_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._dedupe: Dict[str, float] = {}
+        self.occupied_audits: dict[tuple[int, str], tuple[dict[str, Any], int]] = {}
         # NewsIntel runtime state (RiskGuard reads this; no network in hot path)
         self.news_intel: Dict[str, Any] = _default_news_intel()
 

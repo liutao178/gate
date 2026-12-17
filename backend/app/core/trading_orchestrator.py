@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from app.core import liq_guard
 from app.core.clock import utcnow
@@ -529,11 +529,10 @@ class TradingOrchestrator:
                     run.status = "RUNNING"
                     run.started_at = utcnow()
 
-            candles = bus.get_klines(st.symbol, st.timeframe)
             from app.core.strategy_engine import evaluate_strategy
 
             signal = event.snapshot if event.snapshot.get("signal") else evaluate_strategy(
-                st.strategy_type, st.params_json or {}, candles, st.market_type
+                st.strategy_type, st.params_json or {}, bus.get_klines(st.symbol, st.timeframe), st.market_type
             )
             direction = signal.get("signal", "NONE")
             indicators = signal.get("indicators") or {}
@@ -621,7 +620,10 @@ class TradingOrchestrator:
                     return  # do not flip into a new position on the same event
 
             if event.event_type != "MANUAL_TEST" and not settings.kill_switch and settings.execution_mode != "DRY_RUN":
-                conflict = await self._entry_conflict(session, st.symbol)
+                conflict, position_id = await self._entry_conflict(session, st.symbol)
+                if position_id is not None:
+                    await self._reject_occupied(session, st, run, event, direction, indicators, stage, position_id)
+                    return
                 if conflict:
                     await self._reject_precheck(
                         session, st, run, event, direction, indicators, stage, RiskDecision(False, conflict)
@@ -938,12 +940,46 @@ class TradingOrchestrator:
                     eff_leverage=eff_leverage,
                 )
             )
+    async def _reject_occupied(self, session, st, run, event, direction, indicators, stage, position_id):
+        decision = RiskDecision(False, "SYMBOL_OCCUPIED")
+        bar_ts = event.snapshot.get("bar_ts")
+        if event.event_type != "SIGNAL" or event.source != "STRATEGY_SIGNAL" or event.run_id or bar_ts is None:
+            await self._reject_precheck(session, st, run, event, direction, indicators, stage, decision)
+            return
+
+        key = (st.id, direction)
+        received_ms = int(event.received_at * 1000)
+        group = {
+            "bar_ts": bar_ts, "timeframe": event.timeframe, "strategy_version": event.strategy_version,
+            "position_id": position_id, "symbol": st.symbol,
+        }
+        previous = bus.occupied_audits.get(key)
+        if previous and previous[0] == group:
+            snapshot = AuditLog.indicators_snapshot
+            updated = await session.scalar(
+                update(AuditLog).where(
+                    AuditLog.id == previous[1], AuditLog.strategy_id == st.id, AuditLog.symbol == st.symbol,
+                    AuditLog.signal_direction == direction, AuditLog.risk_reason == decision.reason,
+                ).values(indicators_snapshot=func.json_set(
+                    snapshot, "$.repeat_count", func.json_extract(snapshot, "$.repeat_count") + 1,
+                    "$.last_received_ms", received_ms,
+                )).returning(AuditLog.id)
+            )
+            if updated is not None:
+                await session.commit()
+                return
+
+        first = {**indicators, "occupancy": group, "repeat_count": 0, "last_received_ms": received_ms}
+        audit = await self._reject_precheck(session, st, run, event, direction, first, stage, decision)
+        bus.occupied_audits[key] = (group, audit.id)
+
     async def _reject_precheck(self, session, st, run, event, direction, indicators, stage, decision: RiskDecision):
-        session.add(AuditLog(
+        audit = AuditLog(
             strategy_id=st.id, symbol=st.symbol, trigger_source=event.source, signal_direction=direction,
             indicators_snapshot={**indicators, "capacity_check": decision.details}, ai_status="SKIPPED_PRECHECK",
             risk_approved=False, risk_reason=decision.reason, final_action="RISK_REJECTED", run_id=event.run_id,
-        ))
+        )
+        session.add(audit)
         if run:
             run.status = "SUCCEEDED"
             run.stage_summary_json = {**stage, "risk": {
@@ -951,6 +987,7 @@ class TradingOrchestrator:
             }}
             run.finished_at = utcnow()
         await session.commit()
+        return audit
 
     async def _apply_ai_filter(
         self, session, settings, st, run, event, direction, indicators, stage
@@ -1063,23 +1100,24 @@ class TradingOrchestrator:
 
         return True, ai_approved, ai_result
 
-    async def _entry_conflict(self, session, symbol: str, own_id: str = "") -> str | None:
-        if await session.scalar(select(Position.id).where(
+    async def _entry_conflict(self, session, symbol: str, own_id: str = "") -> tuple[str | None, int | None]:
+        position_id = await session.scalar(select(Position.id).where(
             Position.symbol == symbol, Position.status != "CLOSED",
-        ).limit(1)) is not None:
-            return "SYMBOL_OCCUPIED"
+        ).limit(1))
+        if position_id is not None:
+            return "SYMBOL_OCCUPIED", position_id
         if await session.scalar(select(OrderIntent.id).where(
             OrderIntent.symbol == symbol, OrderIntent.client_order_id != own_id,
             OrderIntent.status.notin_(["FILLED", "FAILED", "CANCELED"]),
         ).limit(1)) is not None:
-            return "SYMBOL_PENDING"
+            return "SYMBOL_PENDING", None
         if await session.scalar(select(TradeOrder.id).where(
             TradeOrder.symbol == symbol, TradeOrder.client_order_id != own_id,
             TradeOrder.exec_channel == "GATE_API",
             TradeOrder.status.notin_(["FILLED", "FAILED", "CANCELED", "REJECTED", "EXPIRED"]),
         ).limit(1)) is not None:
-            return "SYMBOL_PENDING"
-        return None
+            return "SYMBOL_PENDING", None
+        return None, None
 
     async def _exchange_conflict(self, settings, symbol: str) -> str | None:
         try:
@@ -1110,7 +1148,7 @@ class TradingOrchestrator:
                 elif not bus.reconcile_ok:
                     reason = "RECONCILE_REQUIRED"
             if not reason and d.settings.execution_mode != "DRY_RUN":
-                reason = await self._entry_conflict(d.session, d.strategy.symbol, d.client_order_id)
+                reason, _ = await self._entry_conflict(d.session, d.strategy.symbol, d.client_order_id)
             if not reason and d.settings.execution_mode != "DRY_RUN":
                 reason = await self._exchange_conflict(d.settings, d.strategy.symbol)
             if not reason:
