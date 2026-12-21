@@ -21,7 +21,24 @@ ROOT = Path(__file__).resolve().parents[1] / "data" / "shadow_ema"
 STATE = ROOT / "state.json"
 STOP = ROOT / "stop"
 URL = "https://api-testnet.gateapi.io/api/v4/futures/usdt/candlesticks"
-PARAMS = {"original": BASE, "filtered": FILTERED}
+LEGACY = {"original": BASE, "filtered": FILTERED}
+TRAILING = dict(activate=.008, gap=.004)
+PARAMS = {**LEGACY, "relaxed": dict(FILTERED, min_votes=2), "trailing": dict(BASE, trailing=TRAILING)}
+
+
+def upgrade(state):
+    if state["params"] == PARAMS:
+        return
+    if state["params"] != LEGACY or set(state["accounts"]) != set(LEGACY):
+        raise ValueError("Parameters changed; archive this run before restarting")
+    state["starts"] = dict.fromkeys(LEGACY, state["start"])
+    for name in PARAMS.keys() - LEGACY.keys():
+        account = PaperAccount()
+        state["accounts"][name] = asdict(account)
+        state["signals"][name] = 0
+        state["equity"][name] = account.cash
+        state["starts"][name] = state["cursor"] + 60
+    state["params"] = PARAMS
 
 
 def candles(client, interval, limit):
@@ -61,8 +78,9 @@ def decide(histories, minute_history, cutoff):
     sampled = cutoff % 900 == 60 or random.Random(cutoff+46).random() < 1-.98**120
     result = {}
     decisions = {}
+    signals = {name: evaluate_strategy("EMA_PULLBACK", params, completed) for name, params in LEGACY.items()}
     for name, params in PARAMS.items():
-        signal = evaluate_strategy("EMA_PULLBACK", params, completed)
+        signal = signals["filtered" if name in ("filtered", "relaxed") else "original"]
         direction = signal["signal"]
         sign = 1 if direction == "LONG" else -1
         reason = "pending"
@@ -76,6 +94,8 @@ def decide(histories, minute_history, cutoff):
             reason = "hourly"
         elif name == "filtered" and higher != sign:
             reason = "four_hour"
+        elif name == "relaxed" and (local, hourly, higher).count(sign) < params["min_votes"]:
+            reason = "votes"
         else:
             result[name] = [direction, completed[-1]["close"], signal["indicators"]["atr"], params]
         decisions[name] = dict(direction=direction, reason=reason)
@@ -96,9 +116,9 @@ def advance(state, minutes, histories, cutoff):
         for name in PARAMS:
             account = PaperAccount(**state["accounts"][name])
             pending = state["pending"].get(name)
-            outcome = account.step(SimpleNamespace(**bar), pending)
+            outcome = account.step(SimpleNamespace(**bar), pending, trailing=PARAMS[name].get("trailing"))
             if outcome:
-                previous = next((item for item in decisions[-2:] if item["name"] == name
+                previous = next((item for item in decisions[-len(PARAMS):] if item["name"] == name
                                  and item["ts"] == bar["ts"]), None)
                 if previous:
                     previous["reason"] = outcome
@@ -113,7 +133,7 @@ def advance(state, minutes, histories, cutoff):
         del history[:-1441]
         for name, decision in state["filters"].get("decisions", {}).items():
             decisions.append(dict(ts=state["cursor"], name=name, **decision))
-        del decisions[:-240]
+        del decisions[:-120 * len(PARAMS)]
         state["observed_minutes"] += 1
         for name in state["pending"]:
             state["signals"][name] += 1
@@ -123,10 +143,10 @@ def advance(state, minutes, histories, cutoff):
 def observe(client, cutoff):
     if STATE.exists():
         state = json.loads(STATE.read_text(encoding="utf8"))
-        if state["params"] != PARAMS:
-            raise ValueError("Parameters changed; archive this run before restarting")
+        upgrade(state)
     else:
-        state = dict(start=cutoff, cursor=cutoff-60, params=PARAMS, observed_minutes=0, pending={},
+        state = dict(start=cutoff, starts=dict.fromkeys(PARAMS, cutoff), cursor=cutoff-60, params=PARAMS,
+                     observed_minutes=0, pending={},
                      accounts={key: asdict(PaperAccount()) for key in PARAMS},
                      signals=dict.fromkeys(PARAMS, 0), equity={})
     if state["cursor"] < cutoff:

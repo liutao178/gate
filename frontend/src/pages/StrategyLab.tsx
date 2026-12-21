@@ -4,23 +4,25 @@ import { ReloadOutlined } from "@ant-design/icons";
 import { createChart, type UTCTimestamp } from "lightweight-charts";
 import { useSnapshot } from "../state/SnapshotContext";
 
-const names = ["original", "filtered"] as const;
+const names = ["original", "filtered", "relaxed", "trailing"] as const;
 type Name = (typeof names)[number];
-type Pair<T> = Record<Name, T>;
-type Position = { side: string; opened: number; entry: number; qty: number; stop: number; target: number; fee: number };
+type Groups<T> = Record<Name, T>;
+type Position = { side: string; opened: number; entry: number; qty: number; stop: number; target: number; fee: number; trailing_active?: boolean };
 type Trade = Position & { closed: number; exit_price: number; net: number; reason: string; exit_fee?: number; slippage?: number };
 type Account = { cash: number; position: Position | null; trades: Trade[]; max_drawdown: number };
-type Point = Pair<number> & { ts: number };
+type Point = Partial<Groups<number>> & { ts: number };
 type Decision = { name: Name; ts: number; direction: string; reason: string };
 type Lab = {
-  start: number; cursor: number; observed_minutes: number; price?: number; accounts: Pair<Account>;
-  equity: Pair<number>; signals: Pair<number>; history?: Point[]; decisions?: Decision[];
-  params: Pair<{ ema_fast: number; ema_slow: number }>;
+  start: number; starts?: Groups<number>; cursor: number; observed_minutes: number; price?: number; accounts: Groups<Account>;
+  equity: Groups<number>; signals: Groups<number>; history?: Point[]; decisions?: Decision[];
+  params: Groups<{ ema_fast: number; ema_slow: number }>;
   filters: { regime: number; hourly: number; four_hour: number };
 };
-const colors = { original: "#2664db", filtered: "#008679" };
-const labels = { original: "原版", filtered: "过滤版" };
+const colors = { original: "#2664db", filtered: "#008679", relaxed: "#b76008", trailing: "#7945bc" };
+const labels = { original: "A 原版", filtered: "B 严格过滤", relaxed: "C 宽松过滤", trailing: "D 移动止盈" };
+const exits: Record<string, string> = { TP: "止盈", SL: "止损", TRAIL: "移动保护退出" };
 const reasons: Record<string, string> = {
+  votes: "三个周期中同向不足两个",
   not_sampled: "本分钟未采样", no_signal: "未满足 EMA 回调条件", regime: "15 分钟环境不支持该方向",
   hourly: "1 小时趋势不一致", four_hour: "4 小时趋势不一致", pending: "等待下一分钟撮合",
   occupied: "已有持仓", cooldown: "冷却期内", drawdown: "达到回撤上限", stop_distance: "止损距离不合规",
@@ -36,7 +38,7 @@ const label = (name: Name) => <Badge color={colors[name]} text={labels[name]} />
 function Curve({ points }: { points: Point[] }) {
   const element = useRef<HTMLDivElement>(null);
   const [hours, setHours] = useState(24);
-  const first = points[Math.max(0, points.length - hours * 60 - 1)];
+  const first = points.slice(-hours * 60 - 1).find((point) => names.every((name) => point[name] != null));
   const last = points.at(-1);
   useEffect(() => {
     if (!element.current || points.length < 2) return;
@@ -47,18 +49,24 @@ function Curve({ points }: { points: Point[] }) {
     });
     for (const name of names) {
       const series = chart.addLineSeries({ color: colors[name], lineWidth: 2, priceLineVisible: false,
-        lastValueVisible: false, lineStyle: name === "filtered" ? 2 : 0 });
-      series.setData(points.slice(-hours * 60 - 1).map((point) => ({
-        time: (point.ts + 8 * 3600) as UTCTimestamp, value: point[name],
-      })));
+        lastValueVisible: false, lineStyle: name === "trailing" || name === "relaxed" ? 2 : 0 });
+      series.setData(points.slice(-hours * 60 - 1).flatMap((point) => {
+        const value = point[name];
+        return value == null ? [] : [{ time: (point.ts + 8 * 3600) as UTCTimestamp, value }];
+      }));
     }
     chart.timeScale().fitContent();
     return () => chart.remove();
   }, [points, hours]);
   return <Card title="虚拟权益 · USDT" extra={<Segmented value={hours} onChange={setHours}
     options={[1, 6, 24].map((value) => ({ value, label: `${value}h` }))} />}>
-    <Space wrap>{names.map((name) => <span key={name}>{label(name)} {last ? money(last[name]) : "—"}</span>)}
-      <Typography.Text type="secondary">北京时间 · {first ? `窗口起点 ${clock(first.ts)}` : "等待采样"}</Typography.Text>
+    <Space wrap>{names.map((name) => {
+      const value = last?.[name];
+      const initial = first?.[name];
+      return <span key={name}>{label(name)} {value != null ? money(value) : "—"}
+        {value != null && initial != null && ` (${signed(value - initial)})`}</span>;
+    })}
+      <Typography.Text type="secondary">{first ? `括号内为自 ${clock(first.ts)} 起的同期权益变化（北京时间，含既有持仓）` : "等待四组共同采样"}</Typography.Text>
     </Space>
     {points.length < 2 ? <Typography.Paragraph>等待两个分钟快照后绘制曲线</Typography.Paragraph>
       : <div ref={element} style={{ height: 254, marginTop: 12 }} />}
@@ -91,6 +99,7 @@ function Summary({ data, name }: { data: Lab; name: Name }) {
         {signed(net)} USDT · {(net / 20).toFixed(3)}%
       </Typography.Text>
     </Space>
+    <div>起算 {clock(data.starts?.[name] ?? data.start)} {position?.trailing_active && <Tag color="purple">移动保护已启动</Tag>}</div>
     <Row gutter={[8, 12]} style={{ marginTop: 12 }}>{metrics.map(([key, value]) => <Col key={key} span={8}>
       <Typography.Text type="secondary">{key}</Typography.Text><div>{value}</div>
     </Col>)}</Row>
@@ -100,9 +109,9 @@ function Summary({ data, name }: { data: Lab; name: Name }) {
 function Records({ data }: { data: Lab }) {
   const positions = names.flatMap((name) => {
     const account = data.accounts[name];
-    return account.position ? [{ ...account.position, name, unrealized: data.equity[name] - account.cash }] : [];
+    return account?.position ? [{ ...account.position, name, unrealized: data.equity[name] - account.cash }] : [];
   });
-  const trades = names.flatMap((name) => data.accounts[name].trades.map((trade) => ({ name, ...trade })))
+  const trades = names.flatMap((name) => (data.accounts[name]?.trades ?? []).map((trade) => ({ name, ...trade })))
     .sort((left, right) => right.closed - left.closed);
   const common = [{ title: "策略", dataIndex: "name", render: label },
     { title: "方向", dataIndex: "side", render: direction }, { title: "张数", dataIndex: "qty" },
@@ -114,11 +123,11 @@ function Records({ data }: { data: Lab }) {
         { title: "浮动盈亏", dataIndex: "unrealized", render: signed }]} /> },
     { key: "trades", label: `已平仓 (${trades.length})`, children: <Table {...table} dataSource={trades}
       rowKey={(item) => `${item.name}-${item.closed}`} columns={[...common, { title: "平仓时间", dataIndex: "closed", render: clock },
-        { title: "平仓价", dataIndex: "exit_price", render: money }, { title: "原因", dataIndex: "reason", render: (reason) => reason === "TP" ? "止盈" : "止损" },
+        { title: "平仓价", dataIndex: "exit_price", render: money }, { title: "原因", dataIndex: "reason", render: (reason) => exits[reason] ?? reason },
         { title: "净盈亏", dataIndex: "net", render: signed }]} /> },
     { key: "decisions", label: "信号与过滤", children: <Table {...table} dataSource={[...(data.decisions ?? [])].reverse()}
       rowKey={(item) => `${item.name}-${item.ts}`} columns={[{ title: "信号时间", dataIndex: "ts", render: clock }, common[0],
-        { title: "方向", dataIndex: "direction", render: direction }, { title: "处理结果 · 最近 240 条", dataIndex: "reason", render: (value) => reasons[value] ?? value }]} /> },
+        { title: "方向", dataIndex: "direction", render: direction }, { title: "处理结果 · 最近 480 条", dataIndex: "reason", render: (value) => reasons[value] ?? value }]} /> },
   ]} /></Card>;
 }
 
@@ -179,10 +188,10 @@ export default function StrategyLab() {
         {data.price != null && <strong>BTC {money(data.price)}</strong>}
         <span>15m 环境 {trend(data.filters.regime)} · 1h {trend(data.filters.hourly)} · 4h {trend(data.filters.four_hour)}</span>
       </Space>
-      <Row gutter={[16, 16]}>{names.map((name) => <Col xs={24} lg={12} key={name}><Summary data={data} name={name} /></Col>)}</Row>
+      <Row gutter={[16, 16]}>{names.filter((name) => data.accounts[name]).map((name) => <Col xs={24} lg={12} key={name}><Summary data={data} name={name} /></Col>)}</Row>
       <Curve points={data.history ?? []} />
       <Records data={data} />
-      <Typography.Text type="secondary">两组独立虚拟账户各从 2,000 USDT 起算，不向交易所下单。权益含浮盈亏，胜率与利润因子仅统计已平仓交易；净盈亏已扣手续费及滑点，不含资金费。过滤版额外检查 15 分钟环境与 1 小时、4 小时趋势。</Typography.Text>
+      <Typography.Text type="secondary">各组独立虚拟账户从 2,000 USDT 起算，不向交易所下单。权益含浮盈亏，胜率与利润因子仅统计已平仓交易；净盈亏已扣手续费及滑点，不含资金费。B 要求 15m、1h、4h 全部同向，C 只需两个同向。D 沿用 A 入场，分钟收盘浮盈达到入场价的 0.8% 后按最佳收盘价回撤 0.4% 移动保护，下一分钟生效。</Typography.Text>
     </>}
   </div>;
 }

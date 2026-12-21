@@ -1,7 +1,7 @@
 """BTC paper-only matching for historical and forward observation. No broker or database access."""
 
 from dataclasses import dataclass, field
-from math import ceil
+from math import ceil, floor
 
 from app.core.pnl import compute_pnl
 
@@ -27,7 +27,7 @@ class PaperAccount:
             return self.cash
         return self.cash + float(compute_pnl(pos["side"], pos["entry"], price, pos["qty"], MULT))
 
-    def step(self, bar, signal=None, final=None):
+    def step(self, bar, signal=None, final=None, *, trailing=None):
         outcome = None
         if signal:
             outcome = ("occupied" if self.position else "cooldown" if bar.ts < self.ready
@@ -65,11 +65,19 @@ class PaperAccount:
                 fee = price * pos["qty"] * MULT * .0005 * self.cost_scale
                 pnl = float(compute_pnl(pos["side"], pos["entry"], price, pos["qty"], MULT, fee))
                 self.cash += pnl
+                stop_reason = "TRAIL" if pos.get("trailing_active") else "SL"
                 self.trades.append(dict(**pos, closed=bar.ts+59, exit_price=price, net=pnl-pos["fee"],
                                         exit_fee=fee, slippage=abs(price-reference)*pos["qty"]*MULT,
-                                        reason="SL" if stopped else "TP" if won else final))
+                                        reason=stop_reason if stopped else "TP" if won else final))
                 self.position = None
                 self.ready = bar.ts + 959
+            elif trailing:
+                sign = 1 if long else -1
+                if sign * (bar.close - pos["entry"]) >= pos["entry"] * trailing["activate"]:
+                    candidate = bar.close * (1 - sign * trailing["gap"])
+                    stop = (floor if long else ceil)(candidate * 10) / 10
+                    if sign * (stop - pos["stop"]) > 0:
+                        pos.update(stop=stop, trailing_active=True)
         if pos:
             equity = self.equity(bar.close)
             self.peak = max(self.peak, equity)

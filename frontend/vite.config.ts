@@ -15,7 +15,7 @@ const labSnapshot: Connect.NextHandleFunction = async (req, res, next) => {
   try {
     const file = resolve(__dirname, "../backend/data/shadow_ema/state.json");
     const state = JSON.parse(await readFile(file, "utf8"));
-    const fields = ["cursor", "start", "observed_minutes", "accounts", "signals", "equity", "filters",
+    const fields = ["cursor", "start", "starts", "observed_minutes", "accounts", "signals", "equity", "filters",
       "history", "price", "decisions", "params"];
     if (!state.accounts?.original || !state.accounts?.filtered || !Number.isFinite(state.cursor)) throw new Error();
     res.end(JSON.stringify(Object.fromEntries(fields.map((key) => [key, state[key]]))));
