@@ -878,6 +878,7 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 4. 评估 LIVE 前是否补 G-21（密钥加密）；G-22 写接口鉴权已补（`X-Local-Token`，GET/SSE 仍开放）。
 5. 历史数据脏了先跑 `scripts/reset_trading_data.py`（先干跑），**不要删库重建**（会连密钥和新闻日历一起丢）。
 6. 备份 `backend/data/` 前确认用 `sqlite3.backup()`，并意识到备份里含明文密钥。
+7. 上线前跑 `python -m scripts.prelive_check`（只读：健康/迁移/风控/备份/Key/auto_size/看门狗）并对照 [LIVE-Readiness](./LIVE-Readiness.md)；每日自动备份由 `python -m scripts.backup_db` + 计划任务 `GateAITrader-DailyBackup` 负责（WAL-safe、保留 30 份）。24.2 的复测项与探针脚本对照见该文档 §4。
 
 ---
 
