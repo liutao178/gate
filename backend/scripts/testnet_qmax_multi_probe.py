@@ -54,7 +54,9 @@ async def _last(s: SystemSetting, sym: str) -> Decimal:
 
 async def _open(s: SystemSetting, sym: str, side: str, contracts: Decimal, tag: str) -> bool:
     left, n, ok_all = contracts, 0, True
-    while left > 0:
+    attempts = 0
+    while left > 0 and attempts < 20:
+        attempts += 1
         chunk = min(left, MAX_CHUNK)
         n += 1
         r = await gate_client.place_order(
@@ -65,7 +67,12 @@ async def _open(s: SystemSetting, sym: str, side: str, contracts: Decimal, tag: 
                         f"status={r.get('status')} filled={r.get('filled_quantity')} {r.get('message') or ''}")
         if not r.get("ok"):
             return False
-        left -= chunk
+        # IOC orders can fill partially: keep opening only the part that actually executed.
+        filled = _d(r.get("filled_quantity")) or Decimal(0)
+        left -= filled if filled > 0 else chunk
+    if left > 0:
+        print(f"{sym} {side}: opening stopped with {left} contracts still unfilled")
+        return False
     return ok_all
 
 

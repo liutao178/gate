@@ -280,23 +280,33 @@ async def main() -> int:
         if below and above:
             r_low = below[-1]["rate"]
             r_high = above[0]["rate"]
+            # Measured 2026-12-25: Gate charges the tiers progressively (the part above the limit
+            # is billed at the next tier's rate), so r_eff rises only marginally instead of jumping
+            # from mr1 to mr2. The full tier-2 rate only applies to positions far above the limit.
             check(
-                "T r_eff steps up across the boundary (tier-1 mr -> tier-2 mr)",
-                r_low is not None and r_high is not None and r_high > r_low + Decimal("0.002"),
+                "T r_eff rises across the boundary (marginal tier, not a full jump)",
+                r_low is not None and r_high is not None and r_high > r_low,
                 f"tier1 {float(r_low) * 100:.4f}% -> tier2 {float(r_high) * 100:.4f}%",
             )
+            nom = above[0]["notional"]
+            mr1, mr2 = _d(t1["maintenance_rate"]), _d(t2["maintenance_rate"])
+            expected = (lim1 * mr1 + (nom - lim1) * mr2) / nom + Decimal("0.00075")
             check(
-                "T r_eff tracks the tier table (mr + ~0.075pp buffer)",
-                abs(r_high - _d(t2["maintenance_rate"])) < Decimal("0.003"),
-                f"observed {float(r_high) * 100:.4f}% vs mr {t2['maintenance_rate']}",
+                "T r_eff matches the marginal tier blend (+0.075pp buffer)",
+                r_high is not None and abs(r_high - expected) < Decimal("0.002"),
+                f"observed {float(r_high) * 100:.4f}% vs blend {float(expected) * 100:.4f}%",
             )
+        tick = _d(contract.get("order_price_round") or 0) or Decimal(0)
         for snap in snaps:
             if snap.get("liq_diff") is None:
                 continue
+            # A cheap contract's liq price is only a few ticks: rounding to the tick alone can be
+            # ~0.6% of the value (TOSHI tick 1e-7 vs liq 1.55e-5), so allow for it.
+            tolerance = max(Decimal("0.005"), (tick / snap["liq"]) * Decimal("1.5") if snap["liq"] else Decimal(0))
             check(
                 f"L cross_liq matches exchange liq at {snap['notional']:.0f} USDT notional",
-                snap["liq_diff"] <= Decimal("0.005"),
-                f"est={snap['liq_est']} exchange={snap['liq']} diff={float(snap['liq_diff']) * 100:.4f}%",
+                snap["liq_diff"] <= tolerance,
+                f"est={snap['liq_est']} exchange={snap['liq']} diff={float(snap['liq_diff']) * 100:.4f}% tol={float(tolerance) * 100:.3f}%",
             )
 
         if not snaps:
@@ -354,21 +364,27 @@ async def main() -> int:
             if not after:
                 check("R position survives the cut (partial)", False, "flat")
             else:
+                room_txt = f"{float(after['room']) * 100:.3f}%" if after["room"] is not None else "n/a (liq=0)"
                 print(
                     f"  after reduce: notional {after['notional']:.2f} "
                     f"tier {_tier(after['notional'], tiers)['tier']} "
-                    f"r_eff {float(after['rate']) * 100:.4f}% room {float(after['room']) * 100:.3f}%"
+                    f"r_eff {float(after['rate']) * 100:.4f}% room {room_txt}"
                 )
-                check(
-                    "R room after the cut is at least the target (tier change can only help)",
-                    after["room"] is not None and after["room"] >= target_room - Decimal("0.003"),
-                    f"target {float(target_room) * 100:.2f}% vs actual {float(after['room']) * 100:.3f}%",
-                )
-                check(
-                    "R exchange liq still matches the closed form after the cut",
-                    after["liq_diff"] is not None and after["liq_diff"] <= Decimal("0.005"),
-                    f"diff {float(after['liq_diff']) * 100 if after['liq_diff'] is not None else float('nan'):.4f}%",
-                )
+                if after["room"] is None:
+                    # Gate reports liq_price=0 for a cross position that is far from liquidation.
+                    check("R position after the cut is far from liquidation (liq_price=0)", True, "liq 0")
+                else:
+                    check(
+                        "R room after the cut is at least the target (tier change can only help)",
+                        after["room"] >= target_room - Decimal("0.003"),
+                        f"target {float(target_room) * 100:.2f}% vs actual {float(after['room']) * 100:.3f}%",
+                    )
+                if after["liq_diff"] is not None:
+                    check(
+                        "R exchange liq still matches the closed form after the cut",
+                        after["liq_diff"] <= Decimal("0.005"),
+                        f"diff {float(after['liq_diff']) * 100:.4f}%",
+                    )
                 if after["notional"] <= lim1 and after.get("rate") is not None:
                     check(
                         "R tier fell back to tier 1 and r_eff followed",

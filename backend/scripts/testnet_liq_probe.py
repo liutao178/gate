@@ -138,16 +138,23 @@ async def main() -> int:
 
         entry = _d(p0["entry_price"])
         lev = _d(p0["leverage"])
-        mmr = _d(p0.get("maintenance_rate"))
+        # `maintenance_rate` on the position is NOT the effective rate (the exchange returns the
+        # table's maximum there, e.g. 0.083); r_eff = maintenance_margin / notional is what the liq
+        # formulas (and liq_guard) actually use (validated in testnet_open_check_probe).
+        mm0 = _d(p0.get("maintenance_margin"))
+        size0 = abs(_d(p0.get("size")) or Decimal(0))
         liq0 = _d(p0.get("liq_price"))
         mark0 = _d(p0.get("mark_price"))
+        contract = await gate_client._request(s, "GET", f"/futures/usdt/contracts/{SYMBOL}", auth=False)
+        mult = Decimal(str((contract or {}).get("quanto_multiplier") or 1))
+        r_eff = mm0 / (size0 * mult * mark0) if (mm0 is not None and size0 > 0 and mark0) else None
         check("Q1 leverage is isolated (>0)", bool(lev and lev > 0), f"leverage={lev} cross_leverage_limit={p0.get('cross_leverage_limit')} pos_margin_mode={p0.get('pos_margin_mode')}")
 
         # ---- Q2: formula vs exchange ----
-        if entry and lev and mmr and liq0:
-            f_liq = _formula_long(entry, lev, mmr)
+        if entry and lev and r_eff and liq0:
+            f_liq = _formula_long(entry, lev, r_eff)
             diff = abs(f_liq - liq0) / liq0 * 100
-            print(f"Q2 formula={f_liq:.2f} exchange={liq0} diff={diff:.3f}%  (mark={mark0})")
+            print(f"Q2 formula={f_liq:.2f} exchange={liq0} diff={diff:.3f}%  (mark={mark0} r_eff={r_eff:.6f})")
             check("Q2 formula vs exchange liq_price within 0.3%", diff < Decimal("0.3"), f"diff={diff:.3f}%")
             dist_ex = (mark0 - liq0) / mark0 * 100 if mark0 else None
             print(f"Q2 liq distance (exchange) = {dist_ex:.2f}% of mark" if dist_ex else "")
@@ -204,9 +211,11 @@ async def main() -> int:
     have = set().union(*[set(e) for e in evs]) if evs else set()
     check("Q4 WS positions push received", bool(evs))
     if evs:
-        want = {"contract", "size", "entry_price", "liq_price", "mark_price", "maintenance_rate", "leverage"}
-        check("Q4 WS positions carry liq_price/maintenance_rate/mark_price", want <= have,
+        want = {"contract", "size", "entry_price", "liq_price", "maintenance_rate", "leverage"}
+        check("Q4 WS positions carry liq_price/maintenance_rate", want <= have,
               f"missing={sorted(want - have)}")
+        if "mark_price" not in have:
+            print("  note: WS positions do not carry mark_price (liq_guard reads REST positions instead)")
 
     bad = [r for r in RESULTS if not r[1]]
     print(f"\nRESULT: {len(RESULTS) - len(bad)}/{len(RESULTS)} checks passed")

@@ -125,7 +125,9 @@ async def run_side(s: SystemSetting, side: str, mult: Decimal, tag: str) -> None
 
     left = contracts
     n = 0
-    while left > 0:
+    attempts = 0
+    while left > 0 and attempts < 20:
+        attempts += 1
         chunk = min(left, MAX_CHUNK)
         n += 1
         res = await gate_client.place_order(
@@ -133,10 +135,15 @@ async def run_side(s: SystemSetting, side: str, mult: Decimal, tag: str) -> None
             client_order_id=f"t-qm-{side[0]}{n}-{tag}", order_type="MARKET", time_in_force="IOC",
             stop_loss=None, take_profit=None, stop_price_type="MARK", protection_expiration=86400,
         )
+        # IOC orders can fill partially (ok=True, filled_quantity < chunk): count what really executed.
+        filled = _d(res.get("filled_quantity")) or Decimal(0)
         if not check(f"{side} open chunk {n}: {chunk} contracts", bool(res.get("ok")),
-                     f"status={res.get('status')} {res.get('message') or ''}"):
+                     f"status={res.get('status')} filled={filled} {res.get('message') or ''}"):
             return
-        left -= chunk
+        left -= filled if filled > 0 else chunk
+    if left > 0:
+        print(f"{side}: opening stopped with {left} contracts still unfilled")
+        return
     await asyncio.sleep(4)
 
     pos = await _positions(s)

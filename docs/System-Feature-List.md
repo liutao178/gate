@@ -867,8 +867,18 @@ Runtime：tick 5s、lease 续约、数据可信度、每日归档、watchdog 自
 
 ### 24.2 强平防护专项的未验证/待办
 
-- 跨档 `Q_max`（大仓位）、long 5× 预检组合、WS 驱动监控、`fill_ingest` 对 `t-lqx-` 成交的处理核对、平逐仓腿对全仓强平价的影响。
-- `margin_auto_reduce` 默认**开**（v1.0.10 起的上 LIVE 决定）；仍需在 Testnet 复测一次自动减仓/全平的实际下单路径。
+**2026-12-25 Testnet 复测（跑之前必须停掉 Gate 后端，否则它的 `liq_guard` 会抢先处置探针的仓位；明细见 [LIVE-Readiness](./LIVE-Readiness.md) §4）**：
+
+- ✅ `margin_auto_reduce` 自动减仓/全平实际下单路径：`testnet_liq_guard_e2e` 42/42（A–F 六场景）。
+- ✅ 跨档 `Q_max`：`testnet_notional_ceiling_probe` 2/2（本账户 119,710 USDT 上限，远低于 BTC 第 1 档 100 万）；`testnet_cross_tier_qmax_probe` 9/9（TOSHI 实测 Gate **边际分档计费**：r_eff 3.0750%→3.0973% 而非整档跳变；跨档两侧 `cross_liq` 与交易所一致；`plan_cut` 减回第 1 档后 r_eff 回到 3.0750%）。
+- ✅ long 5× 预检组合：`testnet_open_check_probe` 30/30（六组合全部开成并验证）。
+- ✅ 平逐仓腿对全仓强平价的影响：新增 `testnet_mixed_close_probe` 12/12（`simulate_remove` 预测 6.3148% vs 交易所 6.3175%）。
+- ✅ 单/双仓 `Q_max`、混合账户、逐仓空头、单/多仓全仓、liq 字段与 WS positions：分别 30/30、28/28、10/10、12/12、9/9、9/9、13/13（WS positions 不含 `mark_price`，`liq_guard` 读 REST，不依赖）。
+- ⚠️ `fill_ingest` 对 `t-lqx-` 成交的处理仍仅靠单测，未单独用探针核对。
+- 📝 WS 驱动监控：现状就是 5s 轮询 `liq_guard.evaluate`（非缺陷）。
+
+> 复测时发现并修复的探针问题：IOC 部分成交应按 `filled_quantity` 推进（`testnet_qmax_probe`/`testnet_qmax_multi_probe`）；`testnet_cross_tier_qmax_probe` 的 r_eff 断言改为边际分档并容差考虑 tick 舍入；`testnet_liq_probe` 的 Q2 改用 `r_eff = maintenance_margin / notional`（position 的 `maintenance_rate` 字段不是有效费率）。
+> 探头会消耗测试网资金：2026-12-25 全套复测后测试账户权益 1969 → 350 USDT。
 
 ### 24.3 上线前建议人工事项
 

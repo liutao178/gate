@@ -60,21 +60,27 @@ cd backend
 ## 4. 24.2 强平防护复测（Testnet，人工执行）
 
 > 以下探针都在 Testnet 开真实仓位（金额小）并在结束时自行平仓；每个都拒绝非 Testnet 主机、不读 LIVE 凭据。
-> 运行前：暂停策略 4，确认 Testnet 无持仓。
+> **跑之前必须停掉 Gate 后端**：运行中的 `liq_guard` 每 5 秒轮询交易所仓位，会看到探针开的 CRITICAL 仓位并抢先自动减仓/全平，
+> 导致断言失败（2026-12-25 实测：后端在跑时 `testnet_qmax_probe` 减仓后剩余 521 vs 2102、`liq_guard_e2e` A/B 偏差；停掉后端后全部通过）。
+> 步骤：暂停策略 4 → 平掉持仓 → 停 Gate 后端（只停 :8000）→ 跑探针 → 重启后端 → 恢复策略 4。
+> 探针会消耗测试网资金（手续费/滑点）：2026-12-25 全套跑完测试账户权益 1969 → 350 USDT（仅 Testnet）。
 
-| 24.2 待验证项 | 脚本 | 验证什么 | 状态（2026-12-25） |
+| 24.2 待验证项 | 脚本 | 验证什么 | 结果（2026-12-25 复测） |
 |---|---|---|---|
-| `margin_auto_reduce` 自动减仓/全平实际下单路径 | `scripts.testnet_liq_guard_e2e` | A 全仓 CRITICAL→减到 Q_max；B FLATTEN→全平；C 逐仓 CRITICAL→全平；D auto_reduce 关→只告警 | 待复测 |
-| 跨档 `Q_max` | `scripts.testnet_cross_tier_qmax_probe`（先跑 `scripts.testnet_notional_ceiling_probe` 看账户能否到档位边界） | r_eff 跨档跳变、跨档 liq 公式、plan_cut+reduce 后 room 与目标一致 | 待复测 |
-| 双仓 `Q_max` / 另一腿强平价 | `scripts.testnet_qmax_multi_probe` | 双全仓下的 Q_max 与另一腿 liq 变化 | 待复测 |
-| 单仓 `Q_max` 公式 | `scripts.testnet_qmax_probe` | 单仓 Q_max 公式 | 待复测 |
-| 强平价字段 / 逐仓部分平仓 / WS positions 推送字段 | `scripts.testnet_liq_probe` | `liq_price` 字段、逐仓 reduce 后 liq 是否变化、WS positions 字段 | 待复测 |
-| 全仓 + 逐仓混合账户 | `scripts.testnet_mixed_margin_probe` | 全仓可用权益需扣除逐仓保证金 | 待复测 |
-| 平逐仓腿后对全仓腿强平价的影响 | 无现成探针（§23.14.2 C 未覆盖） | 需要补一个「平掉逐仓腿后看全仓 room」的探针 | 未覆盖 |
-| long 5× 预检组合 | `scripts.testnet_open_check_probe` | 6 组合中多 5x 之前未开成（保证金不足 / `MARKET_PRICE_TOO_DEVIATED`），需重跑 | 未验证 |
-| `fill_ingest` 对 `t-lqx-` 成交的处理 | 无独立探针（`tests/unit/test_p0_fixes.py` 有部分单测） | 交易所直接成交的补记 | 未单独核对 |
-| WS 驱动监控 | —（当前 `_liq_loop` 是 5s 轮询 `liq_guard.evaluate`，不是 WS 驱动） | 如要做 WS 驱动需另实现 | 现状：轮询 |
-| 端到端下单/保护/WS | `scripts.testnet_e2e` | 最小仓位下单→保护→平仓→撤单 | 待复测 |
+| `margin_auto_reduce` 自动减仓/全平实际下单路径 | `scripts.testnet_liq_guard_e2e` | A 全仓 CRITICAL→减到 Q_max；B FLATTEN→全平；C 逐仓 CRITICAL→全平；E 无本地行→交易所直减；F 本地量小于交易所→本地平+直减剩余；D auto_reduce 关→只告警 | ✅ 42/42（停后端后） |
+| 跨档 `Q_max` | `scripts.testnet_notional_ceiling_probe` + `scripts.testnet_cross_tier_qmax_probe`（TOSHI） | 名义上限/是否够得到档位边界；r_eff 跨档行为；跨档 liq 公式；plan_cut 跨回档位 | ✅ 2/2 + 9/9。BTC 账户上限 119,710 USDT（112.8×），远低于第 1 档 100 万（需 ~9,600 USDT 才跨档）；TOSHI 实测 **Gate 用边际分档计费**（超出部分按下一档费率，r_eff 3.0750%→3.0973%，非整档跳变）；跨档两侧 `cross_liq` 与交易所一致（受 tick 舍入内）；`plan_cut` 减回第 1 档后 r_eff 回到 3.0750% |
+| 双仓 `Q_max` / 另一腿强平价 | `scripts.testnet_qmax_multi_probe` | 双全仓下的 Q_max 与另一腿 liq 变化 | ✅ 28/28 |
+| 单仓 `Q_max` 公式 | `scripts.testnet_qmax_probe` | 单仓 Q_max 减仓后 room≈5%、强平价≈P_t | ✅ 30/30 |
+| 强平价字段 / 逐仓部分平仓 / WS positions 推送字段 | `scripts.testnet_liq_probe` | `liq_price` 字段、逐仓 reduce 后 liq 是否变化、WS positions 字段 | ✅ 13/13。注：WS positions **不含 mark_price**（`liq_guard` 读 REST positions，不依赖它）；position 的 `maintenance_rate` 不是有效费率，`r_eff = maintenance_margin / notional` 才是 |
+| 全仓 + 逐仓混合账户 | `scripts.testnet_mixed_margin_probe` | 全仓可用权益需扣除逐仓保证金 | ✅ 10/10 |
+| 平逐仓腿后对全仓腿强平价的影响 | `scripts.testnet_mixed_close_probe`（新增） | 真实平掉逐仓腿后，`simulate_remove` 预测 vs 交易所 room | ✅ 12/12：预测 6.3148% vs 实际 6.3175%（差 0.0027pp），平仓后 `cross_liq` 与交易所 0.0000% |
+| long 5× 预检组合 | `scripts.testnet_open_check_probe` | 多/空 × 5x/10x/20x 六个组合的预检强平价 | ✅ 30/30，**long 5× 本次已开成并验证**（之前两次未开成） |
+| 逐仓空头强平价 | `scripts.testnet_isolated_short_probe` | 逐仓空头公式、平另一腿后不变 | ✅ 12/12 |
+| 单仓全仓强平价 | `scripts.testnet_cross_probe` | 全仓 liq 公式、部分减仓后 liq 移动 | ✅ 9/9 |
+| 多仓全仓强平价 | `scripts.testnet_multi_cross_probe` | 双全仓公式、平掉一腿后回到单仓公式 | ✅ 9/9 |
+| 端到端下单/保护/WS | `scripts.testnet_e2e` | 最小仓位下单→保护→平仓→撤单；WS 订单/成交字段 | ✅ 30/30（停后端后；后端在跑时 27/29，差在 straddle 上行触发单被拒 `AUTO_TRIGGER_PRICE_GREATE_MARK`） |
+| `fill_ingest` 对 `t-lqx-` 成交的处理 | 无独立探针（`tests/unit/test_p0_fixes.py` 有部分单测） | 交易所直接成交的补记 | ⚠️ 仍只靠单测，未单独核对 |
+| WS 驱动监控 | — | 当前 `_liq_loop` 是 5s 轮询 `liq_guard.evaluate`，不是 WS 驱动 | 现状：轮询（非缺陷） |
 
 ## 5. 首次开实盘 runbook
 
