@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Button, Card, Form, Input, InputNumber, Select, Space, Switch, Tabs, Tag, Typography, message } from "antd";
+import { Button, Card, ConfigProvider, Form, Input, InputNumber, Modal, Select, Space, Switch, Tabs, Tag, Typography, message } from "antd";
 import {
   getAutoSizeChecklist,
   getSettings,
@@ -10,6 +10,11 @@ import {
   testOpenAI,
 } from "../api/client";
 import { useVenue } from "../venue/useVenue";
+import RiskSummary from "./RiskSummary";
+
+const profileLabels: Record<string, string> = {
+  CUSTOM: "自定义", CONSERVATIVE: "保守型", BALANCED: "稳健型", GROWTH: "进取型",
+};
 
 const PROVIDER_PRESETS: Record<string, { base_url: string; model: string }> = {
   openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -21,6 +26,10 @@ export default function SystemSettings() {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [info, setInfo] = useState<Record<string, any>>({});
+  const mode = Form.useWatch("execution_mode", form) ?? info.execution_mode;
+  const profile = Form.useWatch("risk_profile", form) ?? info.risk_profile;
+  const locked = !info.risk_profile || info.execution_mode === "LIVE" || mode === "LIVE";
+  const limits = info.risk_presets?.[profile];
 
   // Shows whether a credential is stored and its masked value (never the full secret).
   const keyStatus = (mask?: string | null) =>
@@ -100,6 +109,20 @@ export default function SystemSettings() {
       ]) {
         if (!body[k]) delete body[k];
       }
+      if (mode !== "DRY_RUN" || info.execution_mode !== "DRY_RUN") delete body.account_equity_usdt;
+      for (const key of Object.keys(body)) {
+        if (String(body[key]) === String(info[key]) || (!form.isFieldTouched(key) && key !== "risk_profile")) {
+          delete body[key];
+        }
+      }
+      if (body.risk_profile) {
+        const confirmed = await new Promise<boolean>((resolve) => Modal.confirm({
+          title: `确认切换至${profileLabels[profile]}？`,
+          content: `日亏比例 ${Number(values.daily_loss_limit_pct) * 100}%，最大杠杆 ${Number(values.max_leverage)}×。${limits ? "将启用强平预检、自动处置、自动降杠杆及保护性平仓优先。" : "将移除预设单笔与组合止损预算上限。"}预算仅约束新开仓；强平自动处置也可能对已有仓位减仓或平仓。`,
+          okText: "确认保存", cancelText: "取消", onOk: () => resolve(true), onCancel: () => resolve(false),
+        }));
+        if (!confirmed) return;
+      }
     }
     setLoading(true);
     try {
@@ -108,7 +131,8 @@ export default function SystemSettings() {
       message.success("设置已保存");
       await load();
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || e.message || "保存失败");
+      const detail = e?.response?.data?.detail;
+      message.error(Array.isArray(detail) ? detail.map((item) => item.msg).join("；") : detail || e.message || "保存失败");
     } finally {
       setLoading(false);
     }
@@ -190,7 +214,7 @@ export default function SystemSettings() {
         <Card title="交易模式与行情源" style={{ marginBottom: 12 }}>
           <Form.Item name="execution_mode" label="执行模式">
             <Select
-              options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v }))}
+              options={["DRY_RUN", "TESTNET", "LIVE"].map((v) => ({ value: v, disabled: v === "LIVE" && !info.risk_profile }))}
               onChange={(mode) => {
                 if (mode === "TESTNET" || mode === "LIVE") {
                   form.setFieldValue("mock_market", false);
@@ -222,13 +246,17 @@ export default function SystemSettings() {
           </Form.Item>
         </Card>
 
+        <RiskSummary info={info} selected={profile} locked={locked} profileLabels={profileLabels} />
+        <details style={{ marginBottom: 12 }}>
+          <summary style={{ cursor: "pointer", padding: 12 }}>高级风控设置 · 全局红线与强平距离</summary>
+          <ConfigProvider componentDisabled={locked}>
         <Card title="全局硬风控红线" style={{ marginBottom: 12 }}>
           <Space wrap size="large">
             <Form.Item name="account_equity_usdt" label="Dry-Run 权益">
-              <InputNumber style={{ width: 160 }} />
+              <InputNumber style={{ width: 160 }} disabled={locked || mode !== "DRY_RUN" || info.execution_mode !== "DRY_RUN"} />
             </Form.Item>
             <Form.Item name="daily_loss_limit_pct" label="日亏熔断比例">
-              <InputNumber style={{ width: 160 }} step={0.01} min={0.01} max={0.05} />
+              <InputNumber style={{ width: 160 }} step={0.01} min={0.01} max={Number(limits?.daily_loss_limit_pct ?? 0.05)} />
             </Form.Item>
             <Form.Item name="strategy_daily_loss_pct" label="单策略日亏比例">
               <InputNumber style={{ width: 160 }} step={0.01} min={0.01} max={0.03} />
@@ -237,7 +265,7 @@ export default function SystemSettings() {
               <InputNumber style={{ width: 160 }} />
             </Form.Item>
             <Form.Item name="max_leverage" label="最大杠杆">
-              <InputNumber style={{ width: 160 }} />
+              <InputNumber style={{ width: 160 }} min={1} max={limits ? Number(limits.max_leverage) : undefined} />
             </Form.Item>
             <Form.Item name="max_exposure_multiple" label="敞口倍数">
               <InputNumber style={{ width: 160 }} step={0.1} />
@@ -266,7 +294,7 @@ export default function SystemSettings() {
               valuePropName="checked"
               tooltip="强平距离进入 CRITICAL 时自动减仓（全仓）/ 全平（逐仓），进入 FLATTEN 时全平。关闭时只发告警 LIQ_ACTION_PENDING，不下单。默认开启（上 LIVE 前的决定），仅 TESTNET/LIVE"
             >
-              <Switch />
+              <Switch disabled={locked || !!limits} />
             </Form.Item>
             <Form.Item name="margin_reduce_ratio" label="单次减仓上限" tooltip="全仓单次最多减掉当前仓位的比例">
               <InputNumber style={{ width: 160 }} min={0.1} max={1} step={0.1} />
@@ -308,7 +336,7 @@ export default function SystemSettings() {
               label="开仓最低强平距离"
               tooltip="开仓前按杠杆估算（逐仓）的强平距离低于该值则拒单 LIQ_TOO_CLOSE；0 表示关闭开仓前的强平校验"
             >
-              <InputNumber style={{ width: 160 }} min={0} max={0.9} step={0.01} />
+              <InputNumber style={{ width: 160 }} min={limits ? 0.01 : 0} max={0.9} step={0.01} />
             </Form.Item>
             <Form.Item
               name="stop_to_liq_ratio_max"
@@ -323,7 +351,7 @@ export default function SystemSettings() {
               valuePropName="checked"
               tooltip="开仓前强平距离校验不通过时，先把杠杆降到刚好满足的整数杠杆再下单（仓位数量按风险预算算，与杠杆无关，降杠杆只会占用更多保证金）；降到 1x 仍不满足才拒单"
             >
-              <Switch />
+              <Switch disabled={locked || !!limits} />
             </Form.Item>
             <Form.Item
               name="liq_maintenance_rate_assumed"
@@ -341,6 +369,8 @@ export default function SystemSettings() {
           </Space>
         </Card>
 
+          </ConfigProvider>
+        </details>
         <Card title="AI 调用预算" style={{ marginBottom: 12 }}>
           <Space wrap size="large">
             <Form.Item name="ai_max_calls_per_minute" label="每分钟调用">
@@ -379,7 +409,7 @@ export default function SystemSettings() {
               <InputNumber style={{ width: 160 }} />
             </Form.Item>
             <Form.Item name="protective_order_priority" label="保护性平仓优先" valuePropName="checked">
-              <Switch />
+              <Switch disabled={locked || !!limits} />
             </Form.Item>
           </Space>
         </Card>

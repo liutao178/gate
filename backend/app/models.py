@@ -204,6 +204,7 @@ class StrategyRun(Base):
 class SystemSetting(Base):
     __tablename__ = "system_settings"
 
+    risk_profile: Mapped[str] = mapped_column(String(16), default="CUSTOM", server_default="CUSTOM")
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     execution_mode: Mapped[str] = mapped_column(String(16), default="DRY_RUN")
     mock_market: Mapped[bool] = mapped_column(Boolean, default=True)

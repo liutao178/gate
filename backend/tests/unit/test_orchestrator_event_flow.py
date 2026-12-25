@@ -188,6 +188,28 @@ def _signal_event(strategy_id: int, *, signal: str = "LONG", source: str = "FAST
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current,target", [("LIVE", None), ("LIVE", "DRY_RUN"), ("DRY_RUN", "LIVE")])
+async def test_live_risk_cannot_change_with_mode(current, target):
+    async with orch_env(execution_mode=current) as (session, settings, _):
+        mode = {"execution_mode": target} if target else {}
+        with pytest.raises(HTTPException) as error:
+            await put_settings(SettingsUpdate(**mode, margin_auto_reduce=False, confirm_live="CONFIRM LIVE"), session)
+        assert error.value.status_code == 409
+        assert settings.execution_mode == current and settings.margin_auto_reduce
+
+
+@pytest.mark.asyncio
+async def test_live_requires_liquidation_checks_before_health_probe():
+    async with orch_env() as (session, settings, _):
+        settings.min_liq_distance_pct = Decimal(0)
+        await session.commit()
+        with patch.object(gate_client, "health_check") as check, pytest.raises(HTTPException) as error:
+            await put_settings(SettingsUpdate(execution_mode="LIVE", confirm_live="CONFIRM LIVE"), session)
+        assert error.value.status_code == 400
+        check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unknown_strategy_returns_without_side_effects():
     async with orch_env() as (session, _settings, Session):
         await orch.trading_orchestrator._handle_event(_signal_event(strategy_id=9999))
@@ -569,7 +591,7 @@ async def test_dual_plus_position_mode_is_rejected():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["KILL_SWITCH", "EXECUTION_MODE_CHANGED"])
+@pytest.mark.parametrize("reason", ["KILL_SWITCH", "EXECUTION_MODE_CHANGED", "RISK_PROFILE_CHANGED"])
 async def test_entry_rechecks_settings_after_intent_commit(monkeypatch, reason):
     async with orch_env() as (session, _settings, Session):
         strategy = await _add_strategy(session)
@@ -580,6 +602,8 @@ async def test_entry_rechecks_settings_after_intent_commit(monkeypatch, reason):
                 settings = await other.scalar(select(SystemSetting))
                 if reason == "KILL_SWITCH":
                     settings.kill_switch = True
+                elif reason == "RISK_PROFILE_CHANGED":
+                    settings.risk_profile = "BALANCED"
                 else:
                     settings.execution_mode = "TESTNET"
                 await other.commit()

@@ -10,8 +10,8 @@
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -63,6 +63,26 @@ def test_downgrade_and_reupgrade_roundtrip(tmp_path: Path) -> None:
     alembic_command.check(cfg)
 
 
+def test_profile_migration_preserves_limits(tmp_path: Path) -> None:
+    from sqlalchemy.orm import Session
+
+    from app.models import SystemSetting
+
+    db = tmp_path / "profiles.db"
+    cfg = _alembic_cfg(db)
+    alembic_command.upgrade(cfg, "head")
+    engine = create_engine(f"sqlite:///{db.as_posix()}", poolclass=NullPool)
+    with Session(engine) as session:
+        session.add(SystemSetting(max_leverage=2, daily_loss_limit_pct=0.015, margin_auto_reduce=False))
+        session.commit()
+    alembic_command.downgrade(cfg, "c7b1e4a20d58")
+    alembic_command.upgrade(cfg, "head")
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute(
+            "SELECT risk_profile, max_leverage, daily_loss_limit_pct, margin_auto_reduce FROM system_settings"
+        ).fetchone() == ("CUSTOM", 2, 0.015, 0)
+
+
 def test_legacy_pre_alembic_db_upgrades_cleanly(tmp_path: Path) -> None:
     """A pre-Alembic DB (like v1.0.8) has tables & rows but no `alembic_version`.
 
@@ -74,7 +94,11 @@ def test_legacy_pre_alembic_db_upgrades_cleanly(tmp_path: Path) -> None:
         pytest.skip("needs backend/data/gate_ai_trader.db; run init_db first")
 
     db = tmp_path / "legacy.db"
-    shutil.copy2(real_db, db)
+    with closing(sqlite3.connect(f"file:{real_db.as_posix()}?mode=ro", uri=True)) as source, \
+            closing(sqlite3.connect(db)) as target:
+        source.backup(target)
+        if "risk_profile" in {column[1] for column in target.execute("PRAGMA table_info(system_settings)")}:
+            target.execute("ALTER TABLE system_settings DROP COLUMN risk_profile")
     # Ensure we test the pre-Alembic state even if the real DB gets stamped later.
     conn = sqlite3.connect(db)
     conn.execute("DROP TABLE IF EXISTS alembic_version")

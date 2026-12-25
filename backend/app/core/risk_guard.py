@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import utcnow
 from app.core.news_intel.risk_bridge import get_news_constraints
 from app.core.pnl import drawdown_pct, settings_day_start, update_equity_peak
+from app.core.risk_profiles import entry_budget
 from app.core.shared_bus import bus
 from app.core.time_sync import time_sync
 from app.models import OrderIntent, Position, SystemSetting, TradeOrder
@@ -419,7 +420,9 @@ class RiskGuard:
             return RiskDecision(False, "AI_BUDGET_EXHAUSTED")
 
         # 10) Size from risk formula
-        risk_budget = equity * Decimal(risk_per_trade_pct)
+        risk_budget = await entry_budget(session, settings, equity * Decimal(risk_per_trade_pct))
+        if risk_budget <= 0:
+            return RiskDecision(False, "EXPOSURE_EXCEEDED", details={"limit": "PORTFOLIO_RISK"})
         stop_distance = abs(entry_price - stop_loss)
         if stop_distance <= 0:
             return RiskDecision(False, "STOP_INVALID")

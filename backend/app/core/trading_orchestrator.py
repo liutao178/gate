@@ -19,6 +19,7 @@ from app.core.pnl import evaluate_margin, update_equity_peak
 from app.core.position_closer import cancel_entry_protection, close_position_market
 from app.core.reconciler import reconciler
 from app.core.risk_guard import RiskDecision, risk_guard
+from app.core.risk_profiles import entry_budget
 from app.core.shared_bus import HardStop, MarketEvent, bus
 from app.core.strategy_engine import suggest_stops
 from app.core.time_sync import time_sync
@@ -1134,7 +1135,9 @@ class TradingOrchestrator:
     async def _execute_entry(self, d: _EntryDraft) -> None:
         """Keep exchange snapshots out of the gap between a fill and its protection commit."""
         async with bus.entry_reconcile_lock:
-            await d.session.refresh(d.settings, ["execution_mode", "mock_market", "kill_switch"])
+            profile = d.settings.risk_profile
+            fields = ["execution_mode", "mock_market", "kill_switch", "risk_profile", "account_equity_usdt", "max_leverage"]
+            await d.session.refresh(d.settings, fields)
             reason = None
             if d.settings.kill_switch:
                 reason = "KILL_SWITCH"
@@ -1142,11 +1145,17 @@ class TradingOrchestrator:
                 reason = "RESUME_REQUIRED"
             elif d.settings.execution_mode != d.order.execution_mode:
                 reason = "EXECUTION_MODE_CHANGED"
+            elif profile != d.settings.risk_profile or d.eff_leverage > d.settings.max_leverage:
+                reason = "RISK_PROFILE_CHANGED"
             elif d.settings.execution_mode != "DRY_RUN":
                 if d.settings.mock_market:
                     reason = "TRADE_REJECTED_MOCK_MARKET"
                 elif not bus.reconcile_ok:
                     reason = "RECONCILE_REQUIRED"
+            if not reason and profile != "CUSTOM":
+                required = abs(d.entry - d.stop_loss) * d.risk.quantity * Decimal(str(d.meta.get("contract_multiplier", 1)))
+                if required <= 0 or required > await entry_budget(d.session, d.settings, required, d.client_order_id):
+                    reason = "PORTFOLIO_RISK"
             if not reason and d.settings.execution_mode != "DRY_RUN":
                 reason, _ = await self._entry_conflict(d.session, d.strategy.symbol, d.client_order_id)
             if not reason and d.settings.execution_mode != "DRY_RUN":
@@ -1159,17 +1168,21 @@ class TradingOrchestrator:
                 if not leverage.get("ok"):
                     reason = "LEVERAGE_SET_FAILED"
             if not reason:
-                await d.session.refresh(d.settings, ["execution_mode", "mock_market", "kill_switch"])
+                await d.session.refresh(d.settings, fields)
                 if d.settings.kill_switch:
                     reason = "KILL_SWITCH"
                 elif d.settings.execution_mode != d.order.execution_mode:
                     reason = "EXECUTION_MODE_CHANGED"
+                elif profile != d.settings.risk_profile or d.eff_leverage > d.settings.max_leverage:
+                    reason = "RISK_PROFILE_CHANGED"
                 elif bus.resume_blocked(d.event.received_at):
                     reason = "RESUME_REQUIRED"
                 elif d.settings.execution_mode != "DRY_RUN" and (not bus.reconcile_ok or d.settings.mock_market):
                     reason = "RECONCILE_REQUIRED"
                 elif bus.open_blocked_stale_market:
                     reason = "MARKET_STALE"
+                elif profile != "CUSTOM" and required > await entry_budget(d.session, d.settings, required, d.client_order_id):
+                    reason = "PORTFOLIO_RISK"
             if reason:
                 d.intent.status = "FAILED"
                 d.intent.last_error = reason

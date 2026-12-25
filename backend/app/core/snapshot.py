@@ -136,6 +136,8 @@ async def build_overview(db: AsyncSession) -> dict[str, Any]:
             pass
     status = bus.status_snapshot()
     return {
+        "snapshot_ts": time.time(),
+        "risk_profile": settings.risk_profile,
         "account_equity_usdt": str(equity),
         "equity_peak_usdt": str(settings.equity_peak_usdt) if settings.equity_peak_usdt is not None else None,
         "drawdown_pct": float(drawdown_pct(settings)),

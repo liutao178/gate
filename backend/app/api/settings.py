@@ -12,6 +12,7 @@ from app.config import AI_PROVIDER_PRESETS, GATE_CANCEL_MAX_RPS, GATE_WRITE_MAX_
 from app.core.gate_client import gate_client
 from app.core.openai_agent import openai_agent
 from app.core.reconciler import TERMINAL_INTENT
+from app.core.risk_profiles import PRESETS
 from app.core.shared_bus import bus
 from app.database import get_db, get_system_settings
 from app.models import AuditLog, OrderIntent, Position, Strategy, SystemSetting, TradeOrder
@@ -43,6 +44,8 @@ def _mask_key(key: Optional[str]) -> Optional[str]:
 
 def settings_to_out(row) -> SettingsOut:
     return SettingsOut(
+        risk_profile=row.risk_profile,
+        risk_presets=PRESETS,
         execution_mode=row.execution_mode,
         mock_market=row.mock_market,
         kill_switch=row.kill_switch,
@@ -176,12 +179,65 @@ async def _guard_account_change(db: AsyncSession, row: SystemSetting, data: dict
             raise HTTPException(status_code=409, detail="存在运行中策略、持仓或未完结订单，禁止切换交易环境。")
 
 
+RISK_FIELDS = frozenset("""
+    risk_profile account_equity_usdt daily_max_loss_usdt max_open_positions max_position_notional_pct
+    cooldown_seconds max_total_notional_pct max_leverage min_margin_ratio max_unrealized_loss_usdt
+    max_drawdown_pct max_consecutive_losses max_slippage_pct max_price_deviation_pct min_notional_usdt
+    min_stop_distance_pct max_stop_distance_pct daily_loss_limit_pct strategy_daily_loss_pct
+    consecutive_loss_pause_count consecutive_loss_pause_hours max_orders_per_day max_unprotected_ms
+    funding_rate_max margin_ratio_warn margin_ratio_reduce max_exposure_multiple auto_flatten_on_drift
+    margin_auto_reduce margin_reduce_ratio min_liq_distance_pct stop_to_liq_ratio_max max_open_orders
+    open_limit_timeout_seconds max_market_data_age_ms trading_day_timezone reconcile_interval_seconds
+    protective_order_priority funding_adverse_window_minutes max_expected_funding_cost_pct_of_risk_budget
+    block_on_stale_funding_data funding_cache_max_seconds allowed_symbols_json
+""".split()) | {field for field in SettingsUpdate.model_fields if field.startswith("liq_")}
+
+
+def _guard_risk_change(row: SystemSetting, data: dict) -> None:
+    current = row.execution_mode
+    target = data.get("execution_mode", current)
+    changed = {key for key in RISK_FIELDS.intersection(data) if data[key] != getattr(row, key)}
+    if changed and "LIVE" in (current, target):
+        raise HTTPException(409, "实盘或切换实盘时禁止修改全局风控。请先单独切至非实盘，调整后再确认。")
+    if any(data[key] is None for key in changed):
+        raise HTTPException(400, "风控参数不能清空。")
+    if "account_equity_usdt" in changed and (current != "DRY_RUN" or target != "DRY_RUN"):
+        raise HTTPException(409, "仅 DRY_RUN 可修改模拟权益。")
+    profile = data.get("risk_profile", row.risk_profile)
+    if profile != "CUSTOM" and profile not in PRESETS:
+        raise HTTPException(400, "未知风险模式。")
+    if profile in PRESETS:
+        for key in ("daily_loss_limit_pct", "max_leverage"):
+            limit = PRESETS[profile][key]
+            if key in changed and data[key] > limit:
+                raise HTTPException(400, "日亏或杠杆超过所选模式上限。")
+            if "risk_profile" in changed:
+                data[key] = min(data.get(key, getattr(row, key)), limit)
+    if target == "LIVE" or profile in PRESETS:
+        def value(key):
+            return data.get(key, getattr(row, key))
+
+        if not (value("margin_auto_reduce") and value("liq_auto_lower_leverage")
+                and value("protective_order_priority") and value("min_liq_distance_pct") > 0
+                and 0 < value("margin_reduce_ratio") <= 1 and 0 < value("stop_to_liq_ratio_max") < 1
+                and 0 < value("max_unprotected_ms") <= 3000
+                and value("liq_watch_distance_pct") > value("liq_warn_distance_pct")
+                > value("liq_critical_distance_pct") > value("liq_flatten_distance_pct") > 0
+                and value("liq_target_distance_pct") > value("liq_warn_distance_pct")):
+            raise HTTPException(400, "实盘和预设模式要求强平预检、自动降杠杆、自动处置及保护性平仓优先，且止损须早于强平。")
+    for key in changed & {"daily_loss_limit_pct", "strategy_daily_loss_pct", "max_open_positions",
+                          "max_leverage", "daily_max_loss_usdt", "max_exposure_multiple", "account_equity_usdt"}:
+        if data[key] <= 0:
+            raise HTTPException(400, f"{key} 必须大于零。")
+
+
 @router.put("", response_model=ApiResponse)
 async def put_settings(body: SettingsUpdate, db: AsyncSession = Depends(get_db)) -> ApiResponse:
     row = await get_system_settings(db)
     data = body.model_dump(exclude_unset=True)
     orig_mode = row.execution_mode
     orig_equity = row.account_equity_usdt
+    _guard_risk_change(row, data)
 
     if "gate_write_min_interval_ms" in data:
         if data["gate_write_min_interval_ms"] < int(1000 / GATE_WRITE_MAX_RPS):

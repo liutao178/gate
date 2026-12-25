@@ -602,6 +602,45 @@ async def _liq_monitor_failure_is_loud_and_fails_safe() -> None:
     bus.liq_level, bus.liq_min_room = "NORMAL", None
 
 
+async def _profile_budget_and_locks() -> None:
+    from fastapi import HTTPException
+
+    from app.api.settings import put_settings
+    from app.core.risk_profiles import entry_budget
+    from app.schemas import SettingsUpdate
+
+    async with env() as (session, settings, _):
+        assert settings.risk_profile == "CUSTOM"
+        response = await put_settings(SettingsUpdate(risk_profile="BALANCED"), session)
+        assert response.data["risk_profile"] == "BALANCED"
+        assert settings.daily_loss_limit_pct == Decimal("0.02") and settings.max_leverage == 3
+        sized = await _evaluate(session, settings, risk_per_trade_pct=Decimal("0.01"))
+        assert sized.approved and sized.quantity == 12
+        smaller = await _evaluate(session, settings)
+        assert smaller.approved and smaller.quantity == 5
+        position = _long(quantity=Decimal("9"))
+        session.add(position)
+        await session.commit()
+        limited = await _evaluate(session, settings)
+        assert limited.approved and limited.quantity == 2
+        position.stop_loss_price = None
+        await session.commit()
+        assert not (await _evaluate(session, settings)).approved
+        position.stop_loss_price = Decimal("95")
+        session.add(OrderIntent(client_order_id="own", symbol="ETH_USDT", side="LONG"))
+        await session.commit()
+        assert await entry_budget(session, settings, Decimal("20")) == 0
+        assert await entry_budget(session, settings, Decimal("20"), "own") == 5
+        for changes in (dict(max_leverage=5), dict(margin_auto_reduce=False), dict(min_liq_distance_pct=0),
+                        dict(liq_auto_lower_leverage=False), dict(protective_order_priority=False)):
+            try:
+                await put_settings(SettingsUpdate(**changes), session)
+            except HTTPException as error:
+                assert error.status_code == 400
+            else:
+                raise AssertionError(changes)
+
+
 async def _liq_settings_validate_ordering() -> None:
     from fastapi import HTTPException
 
@@ -1698,6 +1737,7 @@ TESTS = [
     _margin_state_blocks_opens,
     _liq_level_blocks_opens,
     _liq_settings_validate_ordering,
+    _profile_budget_and_locks,
     _liq_monitor_failure_is_loud_and_fails_safe,
     _open_checks_projected_liq_distance,
     _liq_guard_levels_and_actions,

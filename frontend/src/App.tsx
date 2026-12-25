@@ -71,7 +71,7 @@ function Shell() {
     // Gate: one server-pushed stream. The browser reconnects on its own.
     return subscribeSnapshot(
       ({ overview: ov, ready: rd }) => {
-        setOverview(ov);
+        setOverview({ ...ov, snapshot_ts: ov.snapshot_ts ?? Date.now() / 1000 });
         setReady(rd);
       },
       (msg) => console.error("stream error:", msg),

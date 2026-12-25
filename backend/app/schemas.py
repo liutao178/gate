@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -81,6 +81,7 @@ class StrategyOut(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
+    risk_profile: Literal["CUSTOM", "CONSERVATIVE", "BALANCED", "GROWTH"] = "CUSTOM"
     execution_mode: Optional[str] = None
     mock_market: Optional[bool] = None
     kill_switch: Optional[bool] = None
@@ -181,6 +182,8 @@ class SettingsUpdate(BaseModel):
 
 
 class SettingsOut(BaseModel):
+    risk_profile: str = "CUSTOM"
+    risk_presets: dict[str, dict[str, Decimal]] = Field(default_factory=dict)
     execution_mode: str
     mock_market: bool
     kill_switch: bool
