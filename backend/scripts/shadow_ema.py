@@ -23,16 +23,20 @@ STOP = ROOT / "stop"
 URL = "https://api-testnet.gateapi.io/api/v4/futures/usdt/candlesticks"
 LEGACY = {"original": BASE, "filtered": FILTERED}
 TRAILING = dict(activate=.008, gap=.004)
-PARAMS = {**LEGACY, "relaxed": dict(FILTERED, min_votes=2), "trailing": dict(BASE, trailing=TRAILING)}
+FOUR = {**LEGACY, "relaxed": dict(FILTERED, min_votes=2), "trailing": dict(BASE, trailing=TRAILING)}
+PARAMS = {**FOUR, "adaptive": dict(FILTERED, min_adx=15),
+          "wide": dict(BASE, trailing=dict(activate=.015, gap=.008))}
+FILTER_GROUPS = ("filtered", "relaxed", "adaptive")
 
 
 def upgrade(state):
-    if state["params"] == PARAMS:
-        return
-    if state["params"] != LEGACY or set(state["accounts"]) != set(LEGACY):
+    existing = state["params"]
+    if existing not in (LEGACY, FOUR, PARAMS) or set(state["accounts"]) != set(existing):
         raise ValueError("Parameters changed; archive this run before restarting")
-    state["starts"] = dict.fromkeys(LEGACY, state["start"])
-    for name in PARAMS.keys() - LEGACY.keys():
+    if existing == PARAMS:
+        return
+    state.setdefault("starts", dict.fromkeys(existing, state["start"]))
+    for name in PARAMS.keys() - existing.keys():
         account = PaperAccount()
         state["accounts"][name] = asdict(account)
         state["signals"][name] = 0
@@ -64,7 +68,9 @@ def closed(bars, cutoff, seconds, count=150):
 
 def decide(histories, minute_history, cutoff):
     completed = closed(histories["15m"], cutoff, 900, 151 if cutoff % 900 == 0 else 150)
-    local = regime(pd.DataFrame(completed)).iloc[-1]
+    frame = pd.DataFrame(completed)
+    local = regime(frame).iloc[-1]
+    adaptive = regime(frame, min_adx=PARAMS["adaptive"]["min_adx"]).iloc[-1]
     hourly = trend(pd.DataFrame(closed(histories["1h"], cutoff, 3600))).iloc[-1]
     higher = trend(pd.DataFrame(closed(histories["4h"], cutoff, 14400))).iloc[-1]
     start = cutoff // 900 * 900
@@ -79,8 +85,9 @@ def decide(histories, minute_history, cutoff):
     result = {}
     decisions = {}
     signals = {name: evaluate_strategy("EMA_PULLBACK", params, completed) for name, params in LEGACY.items()}
+    rejected = {}
     for name, params in PARAMS.items():
-        signal = signals["filtered" if name in ("filtered", "relaxed") else "original"]
+        signal = signals["filtered" if name in FILTER_GROUPS else "original"]
         direction = signal["signal"]
         sign = 1 if direction == "LONG" else -1
         reason = "pending"
@@ -90,17 +97,54 @@ def decide(histories, minute_history, cutoff):
             reason = "no_signal"
         elif name == "filtered" and local != sign:
             reason = "regime"
-        elif name == "filtered" and hourly != sign:
+        elif name in ("filtered", "adaptive") and hourly != sign:
             reason = "hourly"
+        elif name == "adaptive" and higher == -sign:
+            reason = "higher_opposite"
+        elif name == "adaptive" and adaptive == -sign:
+            reason = "local_opposite"
         elif name == "filtered" and higher != sign:
             reason = "four_hour"
         elif name == "relaxed" and (local, hourly, higher).count(sign) < params["min_votes"]:
             reason = "votes"
-        else:
-            result[name] = [direction, completed[-1]["close"], signal["indicators"]["atr"], params]
+        if sampled and direction != "NONE":
+            bucket = result if reason == "pending" else rejected
+            bucket[name] = [direction, completed[-1]["close"], signal["indicators"]["atr"], params]
         decisions[name] = dict(direction=direction, reason=reason)
     return result, dict(regime=int(local), hourly=int(hourly), four_hour=int(higher), sampled=sampled,
-                        decisions=decisions)
+                        decisions=decisions, rejected=rejected, adaptive_regime=int(adaptive))
+
+
+def measure(account, bar, outcome):
+    position = account.position
+    if position:
+        if outcome == "filled":
+            position["mfe"] = 0.0
+        if "mfe" in position:
+            marked = account.equity(bar.close) - account.cash - position["fee"]
+            position["mfe"] = max(position["mfe"], marked)
+    elif account.trades and account.trades[-1]["closed"] == bar.ts + 59:
+        trade = account.trades[-1]
+        if outcome == "filled" or "mfe" in trade:
+            trade["mfe"] = max(trade.get("mfe", 0.0), trade["net"])
+            trade["giveback"] = trade["mfe"] - trade["net"] if trade["mfe"] > 0 else None
+
+
+def observe_controls(state, bar, original_fill, original_cash):
+    controls = state.setdefault("controls", dict(start=bar.ts, rejected={}, paired={}))
+    for name in FILTER_GROUPS:
+        account = PaperAccount(**controls["rejected"].get(name, {}))
+        signal = state.get("filters", {}).get("rejected", {}).get(name)
+        account.step(bar, signal)
+        controls["rejected"][name] = asdict(account)
+    for name in ("trailing", "wide"):
+        account = PaperAccount(**controls["paired"].get(name, {}))
+        if original_fill:
+            account = PaperAccount(cash=original_cash, peak=original_cash, trades=account.trades)
+        if original_fill or account.position:
+            outcome = account.step(bar, original_fill, trailing=PARAMS[name]["trailing"])
+            measure(account, bar, outcome)
+            controls["paired"][name] = asdict(account)
 
 
 def advance(state, minutes, histories, cutoff):
@@ -113,10 +157,16 @@ def advance(state, minutes, histories, cutoff):
         if not history and all(name in state["equity"] for name in PARAMS):
             history.append(dict(ts=bar["ts"], **state["equity"]))
         decisions = state.setdefault("decisions", [])
+        candle = SimpleNamespace(**bar)
+        original_cash = state["accounts"]["original"]["cash"]
+        original_fill = None
         for name in PARAMS:
             account = PaperAccount(**state["accounts"][name])
             pending = state["pending"].get(name)
-            outcome = account.step(SimpleNamespace(**bar), pending, trailing=PARAMS[name].get("trailing"))
+            outcome = account.step(candle, pending, trailing=PARAMS[name].get("trailing"))
+            measure(account, candle, outcome)
+            if name == "original" and outcome == "filled":
+                original_fill = pending
             if outcome:
                 previous = next((item for item in decisions[-len(PARAMS):] if item["name"] == name
                                  and item["ts"] == bar["ts"]), None)
@@ -126,6 +176,7 @@ def advance(state, minutes, histories, cutoff):
                     decisions.append(dict(ts=bar["ts"], name=name, direction=pending[0], reason=outcome))
             state["accounts"][name] = asdict(account)
             state["equity"][name] = account.equity(bar["close"])
+        observe_controls(state, candle, original_fill, original_cash)
         state["cursor"] = bar["ts"] + 60
         state["pending"], state["filters"] = decide(histories, minutes, state["cursor"])
         state["price"] = bar["close"]

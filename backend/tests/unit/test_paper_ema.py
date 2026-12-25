@@ -114,7 +114,7 @@ def test_relaxed_requires_two_votes(monkeypatch, hourly, expected):
     cutoff = 3660
     minutes = [dict(ts=3600, open=50000, high=50001, low=49999, close=50000, volume=1)]
     monkeypatch.setattr(shadow_ema, "closed", lambda history, *args: list(history))
-    monkeypatch.setattr(shadow_ema, "regime", lambda frame: frame["vote"])
+    monkeypatch.setattr(shadow_ema, "regime", lambda frame, min_adx=20: frame["vote"])
     monkeypatch.setattr(shadow_ema, "trend", lambda frame: frame["vote"])
     monkeypatch.setattr(shadow_ema, "evaluate_strategy", lambda *args: dict(signal="LONG", indicators=dict(atr=500)))
     histories = {"15m": [dict(vote=0)], "1h": [dict(vote=hourly)], "4h": [dict(vote=1)]}
@@ -122,3 +122,40 @@ def test_relaxed_requires_two_votes(monkeypatch, hourly, expected):
     assert filters["decisions"]["relaxed"]["reason"] == expected
     assert filters["decisions"]["filtered"]["reason"] == "regime"
     assert pending["original"][:3] == pending["trailing"][:3]
+    assert pending["wide"][:3] == pending["original"][:3]
+    assert ("adaptive" in pending) == (hourly == 1)
+    assert "filtered" in filters["rejected"]
+    histories["4h"] = [dict(vote=-1)]
+    assert "adaptive" not in shadow_ema.decide(histories, minutes, cutoff)[0]
+    histories["4h"] = [dict(vote=0)]
+    histories["15m"] = [dict(vote=-1)]
+    assert "adaptive" not in shadow_ema.decide(histories, minutes, cutoff)[0]
+
+
+def test_four_upgrade_keeps_clocks_and_history():
+    state = dict(params=shadow_ema.FOUR, accounts={name: asdict(PaperAccount()) for name in shadow_ema.FOUR},
+                 start=60, starts=dict(original=60, filtered=60, relaxed=120, trailing=120),
+                 cursor=180, history=[dict(ts=180, original=2000)], equity={}, signals={})
+    shadow_ema.upgrade(state)
+    assert state["starts"] == dict(original=60, filtered=60, relaxed=120, trailing=120, adaptive=240, wide=240)
+    assert "wide" not in state["history"][0]
+
+
+def test_shadow_controls_match_size_and_record_giveback():
+    signal = ("LONG", 50000, 500, BASE)
+    state = {"filters": {"rejected": {"filtered": signal}}}
+    candle = bar(60, high=50500)
+    candle.close = 50500
+    shadow_ema.observe_controls(state, candle, signal, 1800)
+    controls = state["controls"]
+    assert controls["rejected"]["filtered"]["position"]["qty"] == 100
+    original = PaperAccount(cash=1800)
+    original.step(candle, signal)
+    assert controls["paired"]["wide"]["position"]["qty"] == original.position["qty"]
+    shadow_ema.observe_controls(state, bar(120), None, 1800)
+    assert controls["paired"]["wide"]["position"]
+    trade = controls["paired"]["trailing"]["trades"][0]
+    assert trade["reason"] == "TRAIL" and trade["net"] < 0
+    assert trade["giveback"] > trade["mfe"] > 0
+    shadow_ema.observe_controls(state, bar(180, low=48000), None, 1800)
+    assert controls["rejected"]["filtered"]["trades"][0]["net"] < 0

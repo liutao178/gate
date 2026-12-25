@@ -12,7 +12,7 @@ def closed_bars(minutes, period):
     return candles
 
 
-def regime(candles):
+def regime(candles, min_adx=20):
     def smooth(series):
         return series.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
 
@@ -24,7 +24,7 @@ def regime(candles):
     true_range = np.maximum(high, close.shift()) - np.minimum(low, close.shift())
     volatility = smooth(true_range) / close
     slope = close.ewm(span=20, adjust=False).mean().diff(3)
-    return np.sign(slope).where((adx >= 20) & volatility.between(.001, .015), 0)
+    return np.sign(slope).where((adx >= min_adx) & volatility.between(.001, .015), 0)
 
 
 def trend(candles):
